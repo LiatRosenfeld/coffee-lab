@@ -114,11 +114,19 @@
   /* ---------- the save queue (D34, D35, D37) ----------
      One entry per key (a carafe letter, or "guess"). A change is sent DELAY ms after the last change,
      or at once with flush(). One request at a time per key; a change made meanwhile is sent after it.
-     A slow or failed request is retried quietly with backoff and never shown as an error (UX.md step 3).
-     A save the server refuses for good (voting closed, other session) is marked "refused" (D37).
+     Statuses: 'saving' → 'saved', or:
+       'refused'  the D37 answer not_open: it didn't reach the server in time (stops);
+       'unsaved'  neutral "Not saved yet": a real error (bad_request, not_found, wrong_session, …) stops,
+                  or busy/server_error still failing after the quiet retries (keeps retrying);
+       'full'     store_full five times, about a minute apart (stops).
+     A slow save or a lost network is retried quietly forever and never shown as an error (UX.md step 3).
      Each version of a save carries sentAt (server clock) fixed when it first leaves the phone and reused on
      retries; a newer version always has a larger sentAt (API.md). An ok answer with stale:true counts as saved. */
-  var REFUSED = { not_open: 1, wrong_session: 1, bad_request: 1, not_found: 1, forbidden: 1, bad_state: 1 };
+  var D37_REFUSED = { not_open: 1 };
+  var STOP = { wrong_session: 1, bad_request: 1, not_found: 1, forbidden: 1, bad_state: 1, conflict: 1, not_draft: 1, unknown: 1 };
+  var SERVER_TROUBLE = { busy: 1, server_error: 1 };   // after QUIET_TRIES failures show "Not saved yet", keep trying
+  var QUIET_TRIES = 6, FULL_TRIES = 5;
+  var FULL_WAIT = useMock && params.get('fullwait') ? +params.get('fullwait') : 60000;   // ?fullwait=<ms> only in practice mode, for testing
 
   CLV.createSaver = function (o) {
     var phoneId = o.phoneId, sessionId = o.sessionId, onChange = o.onChange || function () {}, DELAY = o.delay || 1500;
@@ -126,7 +134,7 @@
     var stopped = false;
 
     function item(key) {
-      return items[key] || (items[key] = { key: key, op: '', payload: null, ver: 0, okVer: 0, timer: null, inflight: false, status: 'idle', attempt: 0, error: '', sentVer: 0, sentAt: 0 });
+      return items[key] || (items[key] = { key: key, op: '', payload: null, ver: 0, okVer: 0, timer: null, inflight: false, status: 'idle', attempt: 0, full: 0, error: '', sentVer: 0, sentAt: 0 });
     }
     function schedule(it, ms) {
       clearTimeout(it.timer);
@@ -137,7 +145,7 @@
       var it = item(key);
       it.op = op; it.payload = payload; it.ver++;
       if (keepSentAt && keepSentAt >= it.sentAt) { it.sentAt = keepSentAt; it.sentVer = it.ver; }
-      it.status = 'saving'; it.error = ''; it.attempt = 0;
+      it.status = 'saving'; it.error = ''; it.attempt = 0; it.full = 0;
       if (!it.inflight) schedule(it, delay == null ? DELAY : delay);
       onChange(key, it.status);
     }
@@ -156,32 +164,37 @@
       onChange(it.key, 'saving');
       try {
         await once('POST', it.op, body, 30000);
-        it.inflight = false; it.attempt = 0;
+        it.inflight = false; it.attempt = 0; it.full = 0; it.error = '';
         it.okVer = Math.max(it.okVer, ver);
         if (it.ver !== it.okVer) { send(it); return; }
         it.status = 'saved';
         onChange(it.key, it.status);
       } catch (e) {
         it.inflight = false;
-        if (REFUSED[e.code]) {
-          if (it.ver !== ver) { send(it); return; }   // a newer change waits; try it too
-          it.status = 'refused'; it.error = e.code;
-          onChange(it.key, it.status);
+        if (it.ver !== ver && (D37_REFUSED[e.code] || STOP[e.code])) { send(it); return; }   // a newer change waits; try it too
+        it.error = e.code;
+        if (D37_REFUSED[e.code]) { it.status = 'refused'; onChange(it.key, it.status); return; }
+        if (STOP[e.code]) { it.status = 'unsaved'; onChange(it.key, it.status); return; }
+        if (e.code === 'store_full') {
+          if (++it.full >= FULL_TRIES) { it.status = 'full'; onChange(it.key, it.status); return; }
+          schedule(it, FULL_WAIT);
           return;
         }
-        schedule(it, backoff(it.attempt++));            // slow or failed: keep "Saving…" and retry
+        it.attempt++;
+        if (SERVER_TROUBLE[e.code] && it.attempt >= QUIET_TRIES && it.status !== 'unsaved') { it.status = 'unsaved'; onChange(it.key, it.status); }
+        schedule(it, backoff(Math.min(it.attempt, 6)));  // slow or network trouble: keep retrying quietly
       }
     }
     function flush(key) {
       var it = items[key];
-      if (it && it.ver !== it.okVer && !it.inflight && it.status !== 'refused') send(it);
+      if (it && it.ver !== it.okVer && !it.inflight && (it.status === 'saving' || it.status === 'unsaved' && SERVER_TROUBLE[it.error])) send(it);
     }
     function flushAll() { Object.keys(items).forEach(flush); }
     /* the page is being hidden or left: send everything not confirmed yet in a way that survives the page */
     function beaconAll() {
       Object.keys(items).forEach(function (k) {
         var it = items[k];
-        if (it.ver === it.okVer || it.status === 'refused') return;
+        if (it.ver === it.okVer || (it.status !== 'saving' && !(it.status === 'unsaved' && SERVER_TROUBLE[it.error]))) return;
         clearTimeout(it.timer); it.timer = null;
         beacon(it.op, bodyOf(it));
         if (!it.inflight) schedule(it, 2000);           // when we come back, confirm it with a normal save
@@ -193,6 +206,7 @@
     function refused() {
       return Object.keys(items).filter(function (k) { return items[k].status === 'refused'; });
     }
+    function withStatus(st) { return Object.keys(items).filter(function (k) { return items[k].status === st; }); }
     function status(key) { return items[key] ? items[key].status : 'idle'; }
     /* sentAt values survive a reload so a re-send never goes backwards */
     /* sentAt of the latest version if it has already left the phone, else 0 (the page keeps it across reloads) */
@@ -200,7 +214,7 @@
     function seed(key, sentAt) { var it = item(key); it.sentAt = Math.max(it.sentAt, sentAt || 0); }
     function sentAtOf(key) { var it = items[key]; return it && it.sentVer === it.ver ? it.sentAt : 0; }
     function stop() { stopped = true; Object.keys(items).forEach(function (k) { clearTimeout(items[k].timer); }); }
-    return { seed: seed, sentAtOf: sentAtOf, maxSentAt: function (k) { return items[k] ? items[k].sentAt : 0; }, queue: queue, flush: flush, flushAll: flushAll, beaconAll: beaconAll, pending: pending, refused: refused, status: status, stop: stop, sessionId: sessionId };
+    return { seed: seed, sentAtOf: sentAtOf, maxSentAt: function (k) { return items[k] ? items[k].sentAt : 0; }, queue: queue, flush: flush, flushAll: flushAll, beaconAll: beaconAll, pending: pending, refused: refused, withStatus: withStatus, status: status, stop: stop, sessionId: sessionId };
   };
 
   /* ---------- small helpers shared by both pages ---------- */

@@ -39,10 +39,11 @@
     var h = location.hash.replace(/^#/, ''), k = '';
     if (h) {
       var m = /(?:^|&)key=([^&]+)/.exec(h);
-      k = decodeURIComponent(m ? m[1] : h);
+      try { k = decodeURIComponent(m ? m[1] : h); } catch (e) { k = ''; }   // a damaged link: ask for it again
       try { localStorage.setItem('clv-admin-key', k); } catch (e) { /* keep in memory */ }
       history.replaceState(null, '', location.pathname + location.search);
     }
+    /* kept in localStorage (not sessionStorage) on purpose, so the professor doesn't have to reopen the secret link every time */
     if (!k) { try { k = localStorage.getItem('clv-admin-key') || ''; } catch (e) { /* none */ } }
     if (!k && CLV.isMock) k = window.CLV_MOCK.adminKey;
     return k;
@@ -60,7 +61,8 @@
   var cur = null;          // current sessionId on this page, or null = New session screen
   var board = null;        // adminBoard answer for cur
   var mapping = null;      // [{team, carafe}] being edited (Draft)
-  var lastDims = null;
+  var lastDims = null;     // from the last board, used only if adminSections has no dimensions
+  var activeDims = null;   // adminSections.dimensions: the categories a new session will snapshot (D4)
   var setup = { name: 'Design Competition Score', n: 8, sec: null };
   var busy = false, fatal = '';
 
@@ -77,15 +79,16 @@
     store_full: 'The server is full for the moment. Try again in a minute.',
     not_draft: 'Voting already opened, so the letters can’t change any more.',
     network: 'Can’t reach the server. Check the Wi-Fi and try again.', timeout: 'The server is slow to answer. Try again.',
-    busy: 'The server is busy. Try again in a moment.', bad_request: 'The server refused that. Check the values.', not_found: 'That session no longer exists.'
+    busy: 'The server is busy. Try again in a moment.', bad_request: 'That wasn’t accepted. Check what you typed and try again.', not_found: 'That session no longer exists.'
   };
-  var errText = function (e) { return ERR[e && e.code] || 'Something went wrong (' + esc(e && e.code || 'error') + '). Try again.'; };
+  var errText = function (e) { return ERR[e && e.code] || 'Something went wrong (' + (e && e.code || 'error') + '). Try again.'; };
 
   /* ---------- loading ---------- */
   async function loadSections() {
     var j = await call('adminSections', {}, { tries: 4 });
     problems = j.problems || [];
-    sections = (j.sections || []).filter(function (x) { return x.active !== false; }).sort(function (a, b) { return (a.order || 0) - (b.order || 0); });
+    activeDims = Array.isArray(j.dimensions) && j.dimensions.length ? j.dimensions : null;
+    sections = (j.sections || []).filter(function (x) { return x.active !== false; });   // server order: by number (API.md item 13)
     if (!sections.some(function (x) { return x.sectionId === setup.sec; })) setup.sec = sections[0] ? sections[0].sectionId : null;
   }
   async function loadPast() {
@@ -167,7 +170,7 @@
     var el = document.getElementById('main');
     if (fatal) {
       el.innerHTML = '<h2 class="h">Open your secret admin link</h2><p class="sub">' + (fatal === 'forbidden'
-        ? 'This browser has an admin key the server doesn’t accept. Open the secret admin link again (the one you keep private).'
+        ? 'This browser’s saved admin link no longer works. Open the secret admin link again (the one you keep private).'
         : 'This page needs the secret admin link, the one that ends in a long code after “#”. Open that link once on this device and it will be remembered.') + '</p>';
       document.getElementById('past').innerHTML = ''; document.getElementById('secs').innerHTML = '';
       if (fatal === 'forbidden') store.del('clv-admin-key');
@@ -183,15 +186,15 @@
   }
 
   function renderSetup() {
-    var dl = lastDims ? lastDims.map(function (d) { return d.label; }) : DEFAULT_DIMS;
+    var src = activeDims || lastDims, dl = src ? src.map(function (d) { return d.label; }) : DEFAULT_DIMS;
     return '<h2 class="h">New tasting session</h2><p class="sub">Set it up, then check the secret carafe letters.</p>' +
       '<div class="card"><div class="field"><span class="fl" id="lbl-sec">Lab section</span><div class="chips" role="group" aria-labelledby="lbl-sec">' +
       sections.map(function (x) { return '<button class="chip ' + (setup.sec === x.sectionId ? 'on' : '') + '" data-act="psec" data-v="' + esc(x.sectionId) + '" aria-pressed="' + (setup.sec === x.sectionId) + '"><span data-secid="' + esc(x.sectionId) + '">' + esc(CLV.sectionName(x)) + '</span></button>'; }).join('') +
       '</div><span class="small">Each section has its own votes, winner and history. <button class="chip" data-act="gosecs" style="margin-top:4px">Edit section numbers</button></span></div>' +
       '<div class="field"><label for="p-name">Session name</label><input id="p-name" value="' + esc(setup.name) + '" maxlength="60"></div>' +
       '<div class="field"><span class="fl" id="lbl-n">Number of teams</span><div class="stp" role="group" aria-labelledby="lbl-n"><button data-act="pn" data-v="-1" aria-label="Fewer teams">−</button><output aria-live="polite">' + setup.n + '</output><button data-act="pn" data-v="1" aria-label="More teams">+</button></div></div>' +
-      '<div class="field"><span class="fl">Categories scored in this session</span><div class="chips">' + dl.map(function (d) { return '<span class="chip">' + esc(d) + '</span>'; }).join('') + '</div>' +
-      '<span class="small">Scored 1 (terrible) to 10 (excellent). A carafe counts only when all categories are scored. You edit this list in the Sheet; each session keeps the list it started with.</span></div>' +
+      '<div class="field"><span class="fl">Categories scored in this session' + (activeDims ? '' : ' (example)') + '</span><div class="chips">' + dl.map(function (d) { return '<span class="chip">' + esc(d) + '</span>'; }).join('') + '</div>' +
+      '<span class="small">Scored 1 (terrible) to 10 (excellent). A carafe counts only when all categories are scored. You can change this list in the Sheet; each session keeps the list it started with.</span></div>' +
       '<button class="btn" data-act="mkmap"' + (setup.sec ? dis() : ' disabled') + '>Next: shuffle carafe letters</button></div>';
   }
 
@@ -206,10 +209,11 @@
     var cs = s.carafes || LET.slice(0, s.teamCount).split(''), ms = mapState();
     return '<h2 class="h">Secret carafe letters</h2><p class="sec">' + esc(s.name) + ' · ' + secSpan(s.section) + '</p><p class="sub">The app shuffled them. Only you see this; students see carafe letters only, never team numbers. Change any letter if you need to.</p><div class="card">' +
       mapping.map(function (m) {
-        return '<div class="maprow"><label for="map-' + m.team + '"><b>Team ' + m.team + '</b></label><select id="map-' + m.team + '" data-t="' + m.team + '" class="' + (ms.used[m.carafe] > 1 ? 'bad' : '') + '"><option value="">–</option>' +
-          cs.map(function (c) { return '<option' + (m.carafe === c ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></div>';
+        var tm = esc(m.team);
+        return '<div class="maprow"><label for="map-' + tm + '"><b>Team ' + tm + '</b></label><select id="map-' + tm + '" data-t="' + tm + '" class="' + (ms.used[m.carafe] > 1 ? 'bad' : '') + '"><option value="">–</option>' +
+          cs.map(function (c) { return '<option' + (m.carafe === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') + '</select></div>';
       }).join('') +
-      (ms.dup.length ? '<p class="warn">Carafe ' + ms.dup.join(', ') + ' is given to two teams.</p>' : '') +
+      (ms.dup.length ? '<p class="warn">Carafe ' + esc(ms.dup.join(', ')) + ' is given to two teams.</p>' : '') +
       '<div class="btns"><button class="btn alt" data-act="shuffle"' + dis() + '>Shuffle again</button></div><div class="btns"><button class="btn alt" data-act="back"' + dis() + '>Back</button><button class="btn" data-act="open"' + (ms.ok && !busy ? '' : ' disabled') + '>Open voting</button></div></div>';
   }
 
@@ -237,7 +241,7 @@
     return '<h2 class="h">' + esc(s.name) + '</h2><p class="sec">' + secSpan(s.section) + '</p><p class="sub">' + st + (s.status === 'Open' && CLV.isMock ? ' · practice mode: simulated phones vote every few seconds' : '') + '</p>' +
       '<div class="pgrid"><div class="card"><div class="stats"><div><b>' + esc(board.phonesVoted || 0) + '</b><small>phones voted</small></div><div><b>' + (lead.length ? lead.map(function (x) { return esc(x.carafe); }).join('=') : '–') + '</b><small>' + (lead.length > 1 ? 'tied for first' : 'leading carafe') + '</small></div>' +
       '<div><b>' + (lead.length ? fmt(lead[0].avg) : '–') + '</b><small>top average</small></div><div><b id="ago">' + agoText(board.lastVoteAt) + '</b><small>last vote</small></div></div>' +
-      (collecting ? '<p class="small" style="margin:0 0 8px">Collecting the last saves: phones that were still saving when you closed voting have up to 30 seconds. The reveal starts by itself in a moment.</p>' : '') +
+      (collecting ? '<p class="small" style="margin:0 0 8px">Phones that were still saving when you closed voting have up to 30 seconds to finish. The reveal starts by itself in a moment.</p>' : '') +
       (s.status === 'Revealed' ? '<p class="small" style="margin:0 0 8px">' + (step === 'coming' ? 'Phones show “Results are coming”. Tap “Show the winner” when you are ready.' : step === 'winner' ? 'Phones now show the winner.' : 'Phones now show the winner and all results.') + '</p>' : '') +
       rk.map(function (x) {
         return '<div class="br ' + (x.rank === 1 && x.avg != null ? 'lead' : '') + '"><span class="rk">' + esc(x.rankLabel != null ? x.rankLabel : x.avg == null ? '' : (x.tie ? '=' : '') + x.rank) + '</span><b class="lt">' + esc(x.carafe) + '</b><span class="tm">Team ' + esc(x.team) + '</span><div class="track"><i style="width:' + ((x.avg || 0) * 10) + '%"></i></div><b>' + fmt(x.avg) + '</b><small>' + esc(x.phones || 0) + ' ph</small></div>';
@@ -347,14 +351,14 @@
     psf: function (v) { pastSec = v; return act(loadPast); },
     addsec: function () {
       var nums = sections.map(function (x) { return parseInt(x.number, 10); }).filter(function (n) { return !isNaN(n); });
-      var num = String(nums.length ? Math.max.apply(null, nums) + 1 : sections.length + 1);
+      var num = String(Math.min(999, nums.length ? Math.max.apply(null, nums) + 1 : sections.length + 1));
       var order = sections.reduce(function (m, x) { return Math.max(m, x.order || 0); }, 0) + 1;
       return act(async function () { await call('adminSaveSection', { number: num, note: '', order: order, active: true }, { tries: 2, retryOn: function (e) { return e.code === 'busy'; } }); await loadSections(); });
     },
     delsec: function (v) {
       var x = secById(v); if (!x) return;
       return act(async function () {
-        await call('adminSaveSection', { sectionId: x.sectionId, number: x.number, note: x.note || '', order: x.order, active: false }, { tries: 3 });
+        await call('adminSaveSection', { sectionId: x.sectionId, number: String(x.number).trim(), note: String(x.note || '').trim(), order: typeof x.order === 'number' ? x.order : undefined, active: false }, { tries: 3 });
         await loadSections();
         if (pastSec === v) { pastSec = 'all'; await loadPast(); }
       });
@@ -385,9 +389,9 @@
       var x = secById(t.dataset.id); if (!x) return;
       if (!/^\d{1,3}$/.test(String(x.number).trim()) || +x.number < 1) { setMsg('A section number is a number from 1 to 999.', true); return; }
       if (/^[=+\-@]/.test(String(x.note || '').trim())) { setMsg('A note can’t start with = + - or @.', true); return; }
-      call('adminSaveSection', { sectionId: x.sectionId, number: String(x.number).trim(), note: String(x.note || '').trim(), order: x.order, active: true }, { tries: 3 })
+      call('adminSaveSection', { sectionId: x.sectionId, number: String(x.number).trim(), note: String(x.note || '').trim(), order: typeof x.order === 'number' ? x.order : undefined, active: true }, { tries: 3 })
         .then(function () { if (board) loadBoard().then(renderMain).catch(function () {}); renderPast(); })
-        .catch(function (err) { setMsg(err.code === 'conflict' ? 'Another section already has number ' + esc(x.number) + '.' : errText(err), true); });
+        .catch(function (err) { setMsg(err.code === 'conflict' ? 'Another section already has number ' + String(x.number).trim() + '.' : errText(err), true); });
     }
   });
 

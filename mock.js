@@ -8,7 +8,9 @@
    Simulated network: 150–600 ms per call; about 1 save in 12 is slow (3–10 s) and about 1 in 30 fails
    (half of those after the server stored it), so the quiet-retry path is exercised.
    Page URL options: ?mockslow=<ms> every save takes that long · ?mockfail=<0..1> failure rate ·
-   ?mockfast=1 no latency · ?sim=0 no simulated phones. Admin key in practice mode: "practice". */
+   ?mockfast=1 no latency · ?sim=0 no simulated phones · ?mockfull=1 every save answers store_full ·
+   ?mockbad=1 every save answers bad_request · ?fullwait=<ms> shortens the 60 s store_full back-off.
+   Validation mirrors src/server/Core.js (types included), so practice mode can't hide a contract bug. Admin key in practice mode: "practice". */
 (function () {
   'use strict';
   var ADMIN_KEY = 'practice';
@@ -20,7 +22,9 @@
     slow: P.has('mockslow') ? +P.get('mockslow') : null,
     fail: P.has('mockfail') ? +P.get('mockfail') : 1 / 30,
     fast: P.get('mockfast') === '1',
-    sim: P.get('sim') !== '0'
+    sim: P.get('sim') !== '0',
+    full: P.get('mockfull') === '1',    // every save answers store_full (to test that path)
+    bad: P.get('mockbad') === '1'       // every save answers bad_request (to test the neutral "Not saved yet")
   };
 
   function seed() {
@@ -83,7 +87,7 @@
   var clone = function (o) { return o == null ? o : JSON.parse(JSON.stringify(o)); };
   function fail(code) { var e = new Error(code); e.mockCode = code; throw e; }
   var mean = function (a) { return a.reduce(function (x, y) { return x + y; }, 0) / a.length; };
-  var lettersOf = function (s) { return LET.slice(0, s.teamCount).split(''); };
+  var lettersOf = function (s) { return s.mapping.map(function (m) { return m.carafe; }).sort(); };   // like Core.carafesOf
   function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
 
   function sectionOf(d, id) {
@@ -167,20 +171,49 @@
     return out;
   }
   function validPhone(p) { return typeof p === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(p); }
+  function isInt(v, lo, hi) { return typeof v === 'number' && isFinite(v) && v % 1 === 0 && v >= lo && v <= hi; }
+  /* Core.cleanText: trimmed text ≤ max, not starting with = + - @; undefined/null → ''; non-string → null */
+  function cleanText(t, max) {
+    if (t === undefined || t === null) return '';
+    if (typeof t !== 'string') return null;
+    t = t.trim();
+    return t.length > max || /^[=+\-@]/.test(t) ? null : t;
+  }
+  /* section number: text of 1–3 digits as typed, value 1–999 (Guardian review; server being changed to match) */
+  function validSectionNumber(n) { return typeof n === 'string' && /^[0-9]{1,3}$/.test(n) && +n >= 1 && +n <= 999; }
   /* the session that accepts saves: the Open one, or one Closed less than 30 s ago (D37) */
   function accepting(d) {
     return d.sessions.find(function (s) { return s.status === 'Open'; }) ||
       d.sessions.find(function (s) { return s.status === 'Closed' && s.closedAt && now() - s.closedAt <= GRACE_MS; }) || null;
   }
-  /* API.md save checks, in order; returns the effective sentAt */
-  function checkSave(d, q) {
-    if (!validPhone(q.phoneId) || !validId(q.sessionId) || (q.sentAt != null && !(typeof q.sentAt === 'number' && q.sentAt > 0))) fail('bad_request');
-    var s = accepting(d);
+  /* Core.checkSaveShape: format only, before anything else */
+  function checkSaveShape(q, kind) {
+    var badSent = q.sentAt !== undefined && q.sentAt !== null && !(typeof q.sentAt === 'number' && isFinite(q.sentAt) && q.sentAt > 0);
+    if (!validPhone(q.phoneId) || !validId(q.sessionId) || badSent || typeof q.carafe !== 'string' || !/^[A-O]$/.test(q.carafe)) return false;
+    if (kind === 'guess') return isInt(q.team, 1, 15);
+    var sc = q.scores;
+    if (!sc || typeof sc !== 'object' || Array.isArray(sc)) return false;
+    var ks = Object.keys(sc);
+    return ks.length >= 1 && ks.length <= 30 && ks.every(function (k) { return isInt(sc[k], 1, 10); });
+  }
+  /* API.md / Core.js save checks, in order: format, session, D37 window; returns the stored (clamped) sentAt */
+  function checkSave(d, q, kind) {
+    if (!checkSaveShape(q, kind)) fail('bad_request');
+    var s = current(d);                                  // the server's "live" session
     if (!s) fail('not_open');
     if (s.sessionId !== q.sessionId) fail('wrong_session');
-    var arrival = now(), sent = q.sentAt == null || q.sentAt > arrival ? arrival : q.sentAt;
-    if (s.status !== 'Open' && !(arrival <= s.closedAt + GRACE_MS && Math.min(sent, arrival) <= s.closedAt)) fail('not_open');
+    var arrival = now(), sent = typeof q.sentAt === 'number' ? Math.min(q.sentAt, arrival) : arrival;   // Core.effectiveSentAt
+    if (s.status !== 'Open' && !(s.status === 'Closed' && arrival <= s.closedAt + GRACE_MS && sent <= s.closedAt)) fail('not_open');
+    if (OPT.full) fail('store_full');
+    if (OPT.bad) fail('bad_request');
     return { s: s, sent: sent };
+  }
+  /* key cap: at most 1,500 fast-store keys (carafes + guesses) per session; only NEW keys are refused */
+  var MAX_KEYS_PER_SESSION = 1500;
+  function capReached(d, sid) {
+    var n = 0, V = d.votes[sid] || {}, G = d.guesses[sid] || {};
+    Object.keys(V).forEach(function (ph) { n += Object.keys(V[ph]).length; });
+    return n + Object.keys(G).length >= MAX_KEYS_PER_SESSION;
   }
   function validId(x) { return typeof x === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(x); }
   function badText(t) { return /^[=+\-@]/.test(String(t || '').trim()); }
@@ -215,30 +248,29 @@
     mine: function (d, q) {
       if (!validPhone(q.phoneId) || !validId(q.sessionId)) fail('bad_request');
       var s = find(d, q.sessionId);
+      if (s.status === 'Draft') fail('not_found');
       var v = (d.votes[s.sessionId] || {})[q.phoneId] || {}, scores = {};
       Object.keys(v).forEach(function (c) { scores[c] = clone(v[c].scores); });
       var g = (d.guesses[s.sessionId] || {})[q.phoneId];
       return { scores: scores, guess: g ? { team: g.team, carafe: g.carafe } : null };
     },
     saveCarafe: function (d, q) {
-      var ck = checkSave(d, q), s = ck.s;
+      var ck = checkSave(d, q, 'carafe'), s = ck.s, sc = q.scores;
       if (lettersOf(s).indexOf(q.carafe) < 0) fail('bad_request');
-      var sc = q.scores || {}, ks = Object.keys(sc);
-      if (!ks.length) fail('bad_request');
-      ks.forEach(function (k) {
-        if (!s.dimensions.some(function (x) { return x.id === k; })) fail('bad_request');
-        if (!(Number.isInteger(sc[k]) && sc[k] >= 1 && sc[k] <= 10)) fail('bad_request');
-      });
-      var V = d.votes[s.sessionId] || (d.votes[s.sessionId] = {}), P = V[q.phoneId] = V[q.phoneId] || {};
+      Object.keys(sc).forEach(function (k) { if (!s.dimensions.some(function (x) { return x.id === k; })) fail('bad_request'); });
+      var V = d.votes[s.sessionId] || (d.votes[s.sessionId] = {});
+      if (!(V[q.phoneId] && V[q.phoneId][q.carafe]) && capReached(d, s.sessionId)) fail('store_full');
+      var P = V[q.phoneId] = V[q.phoneId] || {};
       if (P[q.carafe] && P[q.carafe].sentAt > ck.sent) return { savedAt: now(), stale: true };   // older save arriving late
       P[q.carafe] = { t: now(), sentAt: ck.sent, scores: clone(sc) };
       return { savedAt: now() };
     },
     saveGuess: function (d, q) {
-      var ck = checkSave(d, q), s = ck.s;
-      var team = +q.team;
-      if (!(Number.isInteger(team) && team >= 1 && team <= s.teamCount) || lettersOf(s).indexOf(q.carafe) < 0) fail('bad_request');
+      var ck = checkSave(d, q, 'guess'), s = ck.s;
+      var team = q.team;
+      if (!isInt(team, 1, s.teamCount) || lettersOf(s).indexOf(q.carafe) < 0) fail('bad_request');
       var G = d.guesses[s.sessionId] || (d.guesses[s.sessionId] = {});
+      if (!G[q.phoneId] && capReached(d, s.sessionId)) fail('store_full');
       if (G[q.phoneId] && G[q.phoneId].sentAt > ck.sent) return { savedAt: now(), stale: true };
       G[q.phoneId] = { t: now(), sentAt: ck.sent, team: team, carafe: q.carafe };
       return { savedAt: now() };
@@ -251,36 +283,42 @@
 
     /* ----- professor (admin key) ----- */
     adminSections: function (d) {
+      var sorted = d.sections.slice().sort(function (a, b) {   // Core.sortSections
+        return (+a.number - +b.number) || (a.number < b.number ? -1 : a.number > b.number ? 1 : 0) || ((a.order || 0) - (b.order || 0));
+      });
       return {
-        sections: d.sections.map(function (x) {
+        sections: sorted.map(function (x) {
           var r = clone(x); r.hasSessions = d.sessions.some(function (s) { return s.sectionId === x.sectionId; }); return r;
         }),
-        problems: []
+        problems: [],
+        dimensions: clone(d.dimensions)     // active dimensions (Backend adding this field)
       };
     },
     adminSaveSection: function (d, q) {
-      var x = q.sectionId ? d.sections.find(function (z) { return z.sectionId === q.sectionId; }) : null;
-      if (q.sectionId && !x) fail('not_found');
-      var num = String(q.number == null ? '' : q.number).trim();
-      if (!/^\d{1,3}$/.test(num) || +num < 1 || +num > 999 || String(q.note || '').length > 40 || badText(q.note)) fail('bad_request');
-      var active = q.active !== false;
-      if (active && d.sections.some(function (z) { return z.active && z !== x && String(z.number).trim() === num; })) fail('conflict');
+      var given = q.sectionId !== undefined && q.sectionId !== null && q.sectionId !== '';
+      var x = given ? d.sections.find(function (z) { return z.sectionId === q.sectionId; }) : null;
+      if (given && !x) fail('not_found');
+      var note = cleanText(q.note, 40), active = q.active === undefined ? true : q.active, num = q.number;
+      if (!validSectionNumber(num) || note === null || typeof active !== 'boolean') fail('bad_request');
+      if (q.order !== undefined && !isInt(q.order, 0, 9999)) fail('bad_request');
+      if (active && d.sections.some(function (z) { return z.active && z !== x && z.number === num; })) fail('conflict');   // unique by text
       if (x && !active && d.sessions.some(function (s) { return s.sectionId === x.sectionId; })) fail('conflict');
       if (!x) { x = { sectionId: 'sec-' + now().toString(36) + (d.n++), order: d.sections.length + 1 }; d.sections.push(x); }
-      x.number = num; x.note = String(q.note || '').trim(); x.active = active;
-      if (q.order != null) x.order = +q.order;
+      x.number = num; x.note = note; x.active = active;
+      if (q.order !== undefined) x.order = q.order;
       return { section: clone(x) };
     },
     adminCreateSession: function (d, q) {
-      var n = +q.teamCount;
-      if (!(Number.isInteger(n) && n >= 2 && n <= 15)) fail('bad_request');
+      var n = q.teamCount;
+      if (!validId(q.sectionId) || !isInt(n, 2, 15)) fail('bad_request');
+      var name = cleanText(q.name, 60);
+      if (name === null) fail('bad_request');
       var sec = d.sections.find(function (x) { return x.sectionId === q.sectionId; });
       if (!sec) fail('not_found');
-      if (!sec.active) fail('conflict');
-      if (q.name != null && (String(q.name).length > 60 || badText(q.name))) fail('bad_request');
+      if (!sec.active || !d.dimensions.length) fail('conflict');
       var L = shuffle(LET.slice(0, n).split(''));
       var s = {
-        sessionId: 'ses-' + now().toString(36) + (d.n++), sectionId: q.sectionId, name: String(q.name || '').trim() || 'Design Competition Score',
+        sessionId: 'ses-' + now().toString(36) + (d.n++), sectionId: q.sectionId, name: name || 'Design Competition Score',
         teamCount: n, dimensions: clone(d.dimensions), status: 'Draft', revealStep: '', createdAt: now(), openedAt: null, closedAt: null, revealedAt: null, results: null,
         mapping: L.map(function (c, i) { return { team: i + 1, carafe: c }; })
       };
@@ -290,18 +328,20 @@
     adminSetMapping: function (d, q) {
       var s = find(d, q.sessionId);
       if (s.status !== 'Draft') fail('not_draft');
-      var m = q.mapping || [], seen = {}, letters = lettersOf(s);
-      if (m.length !== s.teamCount) fail('bad_request');
-      m.forEach(function (x) { if (seen[x.carafe] || letters.indexOf(x.carafe) < 0 || !(x.team >= 1 && x.team <= s.teamCount)) fail('bad_request'); seen[x.carafe] = 1; });
-      var teams = {}; m.forEach(function (x) { teams[x.team] = 1; });
-      if (Object.keys(teams).length !== s.teamCount) fail('bad_request');
-      s.mapping = m.map(function (x) { return { team: +x.team, carafe: x.carafe }; }).sort(function (a, b) { return a.team - b.team; });
+      var m = q.mapping, teams = {}, seen = {};
+      if (!Array.isArray(m) || m.length !== s.teamCount) fail('bad_request');
+      m.forEach(function (x) {
+        if (!x || !isInt(x.team, 1, s.teamCount) || typeof x.carafe !== 'string' || x.carafe.length !== 1 || LET.indexOf(x.carafe) < 0) fail('bad_request');
+        if (teams[x.team] || seen[x.carafe]) fail('bad_request');
+        teams[x.team] = seen[x.carafe] = 1;
+      });
+      s.mapping = m.map(function (x) { return { team: x.team, carafe: x.carafe }; }).sort(function (a, b) { return a.team - b.team; });
       return { mapping: clone(s.mapping) };
     },
     adminShuffle: function (d, q) {
       var s = find(d, q.sessionId);
       if (s.status !== 'Draft') fail('not_draft');
-      s.mapping = shuffle(lettersOf(s)).map(function (c, i) { return { team: i + 1, carafe: c }; });
+      s.mapping = shuffle(LET.slice(0, s.teamCount).split('')).map(function (c, i) { return { team: i + 1, carafe: c }; });
       return { mapping: clone(s.mapping) };
     },
     adminOpen: function (d, q) {

@@ -95,6 +95,7 @@
       setTimeout(poll, 0);   // e.g. wrong_session / not_open: reload state
       recheck(key);
     }
+    if (status === 'unsaved') setTimeout(poll, 0);   // e.g. wrong_session: the session changed
     persist();
     if (status !== 'saving') render();
     else updateStatusLine();
@@ -123,7 +124,7 @@
       var j = await api.get('state', {}, { tries: loaded ? 2 : 4 });
       var first = !loaded;
       loaded = true; loadFailed = false;
-      var s = j.session;
+      var s = clean(j.session);
       var changed = first || JSON.stringify(s) !== JSON.stringify(sess) || JSON.stringify(j.results) !== JSON.stringify(results);
       if (s && (!sess || sess.sessionId !== s.sessionId)) { sess = s; startSession(s); }
       else if (!s && sess) { if (saver) saver.stop(); saver = null; L = null; }
@@ -137,6 +138,14 @@
       if (!loaded) { loadFailed = true; render(); }
     }
     pollTimer = setTimeout(poll, document.hidden ? 15000 : 5000);
+  }
+  /* accept only well-formed carafe letters and a sane team count from the server (they go into the page) */
+  function clean(s) {
+    if (!s) return s;
+    s.carafes = (s.carafes || []).filter(function (c) { return /^[A-O]$/.test(c); });
+    s.teamCount = Math.max(0, Math.min(15, parseInt(s.teamCount, 10) || 0));
+    s.dimensions = (s.dimensions || []).filter(function (d) { return d && typeof d.id === 'string'; });
+    return s;
   }
   function mergeResults(r) {
     if (results && results.step === 'all' && r.step === 'all' && !r.myAverages && results.myAverages) return Object.assign({}, r, { myAverages: results.myAverages, myGuess: results.myGuess });
@@ -157,12 +166,13 @@
       '<div class="prog"><i style="width:' + (cs.length ? done / cs.length * 100 : 0) + '%"></i></div>';
   }
   function statusText(c) {
-    var st = cupState(c), saving = saver && saver.status(c) === 'saving';
-    if (L && L.refused[c] === 1) return { cls: 'warn', t: 'Not saved: it reached the server after voting closed.' };
+    var st = cupState(c), sv = saver ? saver.status(c) : 'idle', saving = sv === 'saving', unsaved = sv === 'unsaved';
+    if (L && L.refused[c] === 1) return { cls: 'warn', t: 'Not saved: it didn’t reach the server in time, so it doesn’t count.' };
+    if (sv === 'full') return { cls: 'warn', t: 'Not saved: the server was full, so this carafe doesn’t count. Please tell the professor.' };
     if (L && L.refused[c]) saving = true;
-    if (st === 'done') return { cls: 'saved', t: 'Complete · ' + (saving ? 'Saving…' : 'saved automatically') };
-    if (st === 'part') return { cls: 'warn', t: 'Not complete: score all ' + dims().length + ' categories to count' + (saving ? ' · Saving…' : '') };
-    return { cls: 'saved', t: saving ? 'Saving…' : '' };
+    if (st === 'done') return { cls: unsaved && !saving ? 'muted' : 'saved', t: 'Complete · ' + (saving ? 'Saving…' : unsaved ? 'Not saved yet' : 'saved automatically') };
+    if (st === 'part') return { cls: 'warn', t: 'Not complete: score all ' + dims().length + ' categories to count' + (saving ? ' · Saving…' : unsaved ? ' · Not saved yet' : '') };
+    return { cls: unsaved ? 'muted' : 'saved', t: saving ? 'Saving…' : unsaved ? 'Not saved yet' : '' };
   }
   function updateStatusLine() {
     var el = document.getElementById('cup-status');
@@ -170,28 +180,30 @@
     var cl = document.getElementById('closed-tail');
     if (cl) cl.outerHTML = closedTail();
   }
-  function carafeList(xs) {
-    return xs.length === 1 ? 'carafe ' + xs[0] : 'carafes ' + xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1];
-  }
-  /* D37: "Your scores are saved" only when nothing is pending; otherwise name what did not make it in */
+  function carafeList(xs) { return (xs.length === 1 ? 'carafe ' : 'carafes ') + joinAnd(xs); }
+  /* D37: "Your scores are saved." only when every save got ok; otherwise name what is missing (UX.md wording) */
   function closedTail() {
-    var pend = saver ? saver.pending() : [], ref = L ? Object.keys(L.refused).filter(function (k) { return L.refused[k] === 1; }) : [];
+    var notGuess = function (k) { return k !== 'guess'; };
+    var pend = saver ? saver.pending() : [];
+    var ref = L ? Object.keys(L.refused).filter(function (k) { return L.refused[k] === 1; }) : [];
     if (L) Object.keys(L.refused).forEach(function (k) { if (L.refused[k] === 'checking' && pend.indexOf(k) < 0) pend.push(k); });
-    var pc = pend.filter(function (k) { return k !== 'guess'; }), rc = ref.filter(function (k) { return k !== 'guess'; });
-    var t;
-    if (rc.length || ref.indexOf('guess') >= 0) {
-      t = '<span class="warn">' + (rc.length ? (rc.length === 1 ? 'Carafe ' + rc[0] : 'Carafes ' + rc.join(', ')) + ' didn’t make it in: ' + (rc.length === 1 ? 'it' : 'they') + ' reached the server after voting closed, so ' + (rc.length === 1 ? 'it doesn’t' : 'they don’t') + ' count.' : '') +
-        (ref.indexOf('guess') >= 0 ? ' Your guess didn’t make it in.' : '') + '</span>';
-    } else if (pend.length) {
-      t = 'Saving ' + (pc.length ? carafeList(pc) : 'your guess') + '…';
-    } else t = 'Your scores are saved.';
+    var full = saver ? saver.withStatus('full') : [], uns = saver ? saver.withStatus('unsaved') : [];
+    var rc = ref.filter(notGuess), fc = full.filter(notGuess), uc = uns.filter(notGuess), pc = pend.filter(notGuess), msgs = [];
+    if (rc.length) msgs.push(rc.length === 1 ? 'Carafe ' + rc[0] + ' didn’t reach the server in time, so it doesn’t count.' : 'Carafes ' + joinAnd(rc) + ' didn’t reach the server in time, so they don’t count.');
+    if (ref.indexOf('guess') >= 0) msgs.push('Your guess didn’t reach the server in time.');
+    fc.forEach(function (c) { msgs.push('Not saved: the server was full, so carafe ' + esc(c) + ' doesn’t count. Please tell the professor.'); });
+    var warn = msgs.length ? '<span class="warn">' + msgs.join(' ') + '</span>' : '';
+    var grey = uc.length || uns.indexOf('guess') >= 0 || full.indexOf('guess') >= 0 ? ' <span class="muted">Not saved yet: ' + (uc.length ? carafeList(uc) : 'your guess') + '.</span>' : '';
+    var saving = pend.length ? ' Saving ' + (pc.length ? carafeList(pc) : 'your guess') + '…' : '';
+    var t = warn || grey || saving ? (warn + grey + saving).trim() : 'Your scores are saved.';
     return '<span id="closed-tail">' + t + '</span>';
   }
+  function joinAnd(xs) { xs = xs.map(esc); return xs.length === 1 ? xs[0] : xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1]; }
   function cupForm(c, dis) {
     var sc = myCup(c);
     return dims().map(function (d) {
       var btns = '';
-      for (var n = 1; n <= 10; n++) btns += '<button class="' + (sc[d.id] === n ? 'on' : '') + '" data-act="set" data-c="' + c + '" data-d="' + esc(d.id) + '" data-v="' + n + '" aria-pressed="' + (sc[d.id] === n) + '"' + (dis ? ' disabled' : '') + '>' + n + '</button>';
+      for (var n = 1; n <= 10; n++) btns += '<button class="' + (sc[d.id] === n ? 'on' : '') + '" data-act="set" data-c="' + esc(c) + '" data-d="' + esc(d.id) + '" data-v="' + n + '" aria-pressed="' + (sc[d.id] === n) + '"' + (dis ? ' disabled' : '') + '>' + n + '</button>';
       return '<div class="dim"><div class="dl">' + esc(d.label) + '<em>' + (sc[d.id] ? '' : 'not scored') + '</em></div><div class="row10" role="group" aria-label="' + esc(d.label) + '">' + btns + '</div></div>';
     }).join('');
   }
@@ -218,28 +230,28 @@
     var part0 = cs.filter(function (c) { return cupState(c) !== 'done'; });
     if (view.mode === 'thanks' && g) {
       h += '<div class="note done-note"><b>Submitted ✓</b><br>Your scores and your guess are in. You guessed carafe <b>' + esc(g.carafe) + '</b> for Team ' + esc(g.team) + '.' + (dis ? '' : ' You can still change them until voting closes.') +
-        (saver && saver.status('guess') === 'saving' ? ' <span class="saved">Saving…</span>' : '') + '</div>' +
-        (part0.length ? '<p class="warn">Not complete, so not counted: carafe ' + part0.join(', ') + '</p>' : '') +
+        (saver && saver.status('guess') === 'saving' ? ' <span class="saved">Saving…</span>' : saver && /unsaved|full/.test(saver.status('guess')) ? ' <span class="muted">Not saved yet</span>' : '') + '</div>' +
+        (part0.length ? '<p class="warn">Not complete, so not counted: carafe ' + esc(part0.join(', ')) + '</p>' : '') +
         '<div class="btns"><button class="btn alt" data-act="glist">Back to carafes</button></div>';
     } else if (view.mode === 'guess') {
       var gt = view.gt != null ? view.gt : g && g.team, gc = view.gc != null ? view.gc : g && g.carafe, ok = gt && gc && !dis, teams = '';
-      for (var t = 1; t <= sess.teamCount; t++) teams += '<button class="chip ' + (gt === t ? 'on' : '') + '" data-act="gteam" data-v="' + t + '" aria-pressed="' + (gt === t) + '"' + (dis ? ' disabled' : '') + '>Team ' + t + '</button>';
+      for (var t = 1; t <= sess.teamCount; t++) teams += '<button class="chip ' + (gt === t ? 'on' : '') + '" data-act="gteam" data-v="' + esc(t) + '" aria-pressed="' + (gt === t) + '"' + (dis ? ' disabled' : '') + '>Team ' + esc(t) + '</button>';
       h += '<h3 class="gq">One last question</h3><p class="sub">Before you submit: which carafe do you think your team made?</p>' +
         '<div class="field"><span class="fl" id="lbl-team">Your team</span><div class="chips" role="group" aria-labelledby="lbl-team">' + teams + '</div></div>' +
         '<div class="field"><span class="fl" id="lbl-caf">Your team’s carafe is…</span><div class="tiles" role="group" aria-labelledby="lbl-caf">' +
-        cs.map(function (c) { return '<button class="tile ' + (gc === c ? 'sel' : '') + '" data-act="gcup" data-v="' + c + '" aria-pressed="' + (gc === c) + '" aria-label="Carafe ' + c + '"' + (dis ? ' disabled' : '') + '>' + caf(c) + '</button>'; }).join('') + '</div></div>' +
-        (part0.length && !dis ? '<p class="warn">Not complete yet, so they won’t count: carafe ' + part0.join(', ') + '</p>' : '') +
+        cs.map(function (c) { return '<button class="tile ' + (gc === c ? 'sel' : '') + '" data-act="gcup" data-v="' + esc(c) + '" aria-pressed="' + (gc === c) + '" aria-label="Carafe ' + esc(c) + '"' + (dis ? ' disabled' : '') + '>' + caf(c) + '</button>'; }).join('') + '</div></div>' +
+        (part0.length && !dis ? '<p class="warn">Not complete yet, so they won’t count: carafe ' + esc(part0.join(', ')) + '</p>' : '') +
         '<div class="btns"><button class="btn alt" data-act="glist">Back to carafes</button><button class="btn gold" data-act="gsubmit"' + (ok ? '' : ' disabled') + '>' + (g ? 'Submit again' : 'Submit') + '</button></div>';
     } else if (view.cup && cs.indexOf(view.cup) >= 0) {
       var c = view.cup, i = cs.indexOf(c), st = statusText(c);
-      h += '<div class="dots" aria-hidden="true">' + cs.map(function (x) { return '<b class="' + (cupState(x) === 'done' ? 'd' : '') + ' ' + (x === c ? 'c' : '') + '">' + x + '</b>'; }).join('') + '</div>' +
-        '<div class="cuphead">' + caf(c, 'mini') + '<div><b style="font-size:22px">Carafe ' + c + '</b><br><span id="cup-status" class="' + st.cls + '">' + st.t + '</span></div></div>' + cupForm(c, dis) +
-        '<div class="btns"><button class="btn alt" data-act="cup" data-v="">All carafes</button><button class="btn" data-act="next" data-v="' + i + '">' + (i < cs.length - 1 ? 'Next carafe' : dis ? 'Done' : 'Finish') + '</button></div>';
+      h += '<div class="dots" aria-hidden="true">' + cs.map(function (x) { return '<b class="' + (cupState(x) === 'done' ? 'd' : '') + ' ' + (x === c ? 'c' : '') + '">' + esc(x) + '</b>'; }).join('') + '</div>' +
+        '<div class="cuphead">' + caf(c, 'mini') + '<div><b style="font-size:22px">Carafe ' + esc(c) + '</b><br><span id="cup-status" class="' + st.cls + '">' + st.t + '</span></div></div>' + cupForm(c, dis) +
+        '<div class="btns"><button class="btn alt" data-act="cup" data-v="">All carafes</button><button class="btn" data-act="next" data-v="' + esc(i) + '">' + (i < cs.length - 1 ? 'Next carafe' : dis ? 'Done' : 'Finish') + '</button></div>';
     } else {
       var part = cs.filter(function (c) { return cupState(c) === 'part'; });
       h += '<p class="sub" style="margin-top:12px">' + (dis ? 'Tap a carafe to see your scores.' : 'Tap a carafe to score it. Score all ' + dims().length + ' categories or it won’t count. You can change scores until voting closes.') + '</p>' +
-        (part.length && !dis ? '<p class="warn">Not complete yet: carafe ' + part.join(', ') + '</p>' : '') +
-        '<div class="tiles">' + cs.map(function (c) { var s = cupState(c); return '<button class="tile ' + s + '" data-act="cup" data-v="' + c + '" aria-label="Carafe ' + c + (s === 'done' ? ', complete' : s === 'part' ? ', not complete' : '') + '">' + caf(c) + '</button>'; }).join('') + '</div>' +
+        (part.length && !dis ? '<p class="warn">Not complete yet: carafe ' + esc(part.join(', ')) + '</p>' : '') +
+        '<div class="tiles">' + cs.map(function (c) { var s = cupState(c); return '<button class="tile ' + s + '" data-act="cup" data-v="' + esc(c) + '" aria-label="Carafe ' + esc(c) + (s === 'done' ? ', complete' : s === 'part' ? ', not complete' : '') + '">' + caf(c) + '</button>'; }).join('') + '</div>' +
         (g ? '<div class="note done-note"><b>Submitted ✓</b> · your guess: carafe ' + esc(g.carafe) + ' for Team ' + esc(g.team) + '</div>' : '') +
         (dis ? '' : '<div class="btns"><button class="btn ' + (g ? 'alt' : 'gold') + '" data-act="guess">' + (g ? 'Change my guess' : 'Finish: guess your carafe and submit') + '</button></div>');
     }
@@ -260,7 +272,7 @@
   function winnerCard() {
     var xs = winners();
     return '<div class="win place new">' + caf(xs.map(function (x) { return x.carafe; }).join(''), 'big') +
-      '<h2 class="h" style="margin-top:12px">' + (xs.length > 1 ? 'It’s a tie: carafes ' + xs.map(function (x) { return x.carafe; }).join(' and ') : 'Carafe ' + esc(xs[0].carafe) + ' wins!') + '</h2>' +
+      '<h2 class="h" style="margin-top:12px">' + (xs.length > 1 ? 'It’s a tie: carafes ' + xs.map(function (x) { return esc(x.carafe); }).join(' and ') : 'Carafe ' + esc(xs[0].carafe) + ' wins!') + '</h2>' +
       '<p class="sub">' + xs.map(function (x) { return 'Made by Team ' + esc(x.team); }).join(' · ') + '<br>' + fmt(xs[0].avg) + ' average from ' + esc(xs[0].phones) + ' phones</p></div>';
   }
   function renderReveal(el) {
