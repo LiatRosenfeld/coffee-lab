@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Coffee Lab Voting</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <h1>Coffee Lab Voting</h1>
+  <span class="tag" id="tag"></span>
+</header>
+<main class="wrap" id="stu" aria-live="polite"><div class="s"><p class="sub">Loading…</p></div></main>
+<div id="pop"></div>
+<script src="config.js"></script>
+<script src="mock.js"></script>
+<script src="api.js"></script>
+<script>
+/* Student page (docs/UX.md "Student flow"; prototype/index.html). Talks to the server only through CLV.api (docs/API.md).
+   Scores are kept on this phone until the server confirms them (D6, D34, D35); team numbers are never received
+   before the reveal (D5), so the page has nothing to hide. */
+(function () {
+  'use strict';
+  var esc = CLV.esc, caf = CLV.caf, fmt = CLV.fmt, api = CLV.api, store = CLV.store;
+  if (CLV.isMock) document.getElementById('tag').textContent = 'Practice mode · data stays in this browser';
+
+  /* anonymous phone id (D6) */
+  var PHONE = (function () {
+    var v = null;
+    try { v = localStorage.getItem('clv-phone'); } catch (e) { /* private mode */ }
+    if (!v || !/^[A-Za-z0-9_-]{1,40}$/.test(v)) {
+      var a = new Uint8Array(12); crypto.getRandomValues(a);
+      v = 'p-' + Array.from(a, function (b) { return (b % 36).toString(36); }).join('');
+      try { localStorage.setItem('clv-phone', v); } catch (e) { /* keep in memory */ }
+    }
+    return v;
+  })();
+
+  var sess = null;          // session from op=state
+  var results = null;       // results from op=state / op=results
+  var loaded = false, loadFailed = false;
+  /* this phone's copy for the current session, kept in localStorage */
+  var L = null;             // {sid, scores:{A:{dimId:n}}, guess:{team,carafe}|null, dirty:{A:1,guess:1}, sentAt:{A:ms}, popDone, refused:{}}
+  var saver = null;
+  var view = { cup: null, mode: null, gt: null, gc: null };  // mode: null | 'guess' | 'thanks'
+  var fullResultsFor = null;
+
+  var persist = function () { if (L) store.set('clv-student', L); };
+  var letters = function () { return sess ? sess.carafes : []; };
+  var dims = function () { return sess ? sess.dimensions : []; };
+  var myCup = function (c) { return (L && L.scores[c]) || {}; };
+  function cupState(c) {
+    var sc = myCup(c), n = dims().filter(function (d) { return sc[d.id]; }).length;
+    return n === dims().length && n ? 'done' : n ? 'part' : '';
+  }
+  var isOpen = function () { return sess && sess.status === 'Open'; };
+
+  /* ---------- session start: restore local copy, merge with op=mine, re-send what is not confirmed ---------- */
+  function startSession(s) {
+    if (saver) saver.stop();
+    var old = store.get('clv-student');
+    L = old && old.sid === s.sessionId ? old : { sid: s.sessionId, scores: {}, guess: null, dirty: {}, sentAt: {}, popDone: false, refused: {} };
+    L.refused = L.refused || {}; L.sentAt = L.sentAt || {}; L.maxSent = L.maxSent || {};
+    view = { cup: null, mode: null, gt: null, gc: null };
+    fullResultsFor = null;
+    saver = CLV.createSaver({ phoneId: PHONE, sessionId: s.sessionId, onChange: onSave });
+    Object.keys(L.maxSent).forEach(function (k) { saver.seed(k, L.maxSent[k]); });
+    Object.keys(L.refused).forEach(function (k) { if (L.refused[k] === 'checking') recheck(k); });
+    persist();
+    var sid = s.sessionId;
+    api.get('mine', { phoneId: PHONE, sessionId: sid }, { tries: 4 }).then(function (j) {
+      if (!L || L.sid !== sid) return;
+      Object.keys(j.scores || {}).forEach(function (c) { if (!L.dirty[c]) L.scores[c] = j.scores[c]; });
+      if (!L.dirty.guess && j.guess) L.guess = { team: +j.guess.team, carafe: j.guess.carafe };
+      persist(); render();
+    }).catch(function () { /* keep the local copy */ });
+    Object.keys(L.dirty).forEach(function (k) { requeue(k, 0); });
+  }
+  /* re-send after a reload: a save that already left the phone keeps its first sentAt (D37) */
+  function requeue(k, delay) {
+    var keep = L.sentAt[k] || 0;
+    if (k === 'guess') { if (L.guess) saver.queue('guess', 'saveGuess', { team: L.guess.team, carafe: L.guess.carafe }, delay, keep); }
+    else saver.queue(k, 'saveCarafe', { carafe: k, scores: Object.assign({}, L.scores[k] || {}) }, delay, keep);
+  }
+  function onSave(key, status) {
+    if (!L) return;
+    var sa = saver ? saver.sentAtOf(key) : 0;
+    if (sa) L.sentAt[key] = sa; else delete L.sentAt[key];
+    if (saver && saver.maxSentAt(key)) L.maxSent[key] = Math.max(L.maxSent[key] || 0, saver.maxSentAt(key));
+    if (status === 'saved') { delete L.dirty[key]; delete L.refused[key]; delete L.sentAt[key]; }
+    if (status === 'refused') {
+      L.refused[key] = 'checking'; delete L.dirty[key]; delete L.sentAt[key];   // shown as "Saving…" until re-checked
+      setTimeout(poll, 0);   // e.g. wrong_session / not_open: reload state
+      recheck(key);
+    }
+    persist();
+    if (status !== 'saving') render();
+    else updateStatusLine();
+  }
+
+  /* a refused save may still be in: an earlier copy (answer lost, or sent by beacon) can have arrived in time.
+     Ask op=mine; if the server holds exactly what this phone has, it is saved (D37: name only what is really missing). */
+  function recheck(key) {
+    var sid = L && L.sid;
+    api.get('mine', { phoneId: PHONE, sessionId: sid }, { tries: 3 }).then(function (j) {
+      if (!L || L.sid !== sid || L.refused[key] !== 'checking') return;
+      var same = key === 'guess'
+        ? !!(j.guess && L.guess && +j.guess.team === L.guess.team && j.guess.carafe === L.guess.carafe)
+        : JSON.stringify(sortKeys(j.scores && j.scores[key])) === JSON.stringify(sortKeys(L.scores[key]));
+      if (same) delete L.refused[key]; else L.refused[key] = 1;
+      persist(); render();
+    }).catch(function () { if (L && L.refused[key] === 'checking') { L.refused[key] = 1; persist(); render(); } });
+  }
+  function sortKeys(o) { var r = {}; Object.keys(o || {}).sort().forEach(function (k) { r[k] = o[k]; }); return r; }
+
+  /* ---------- polling op=state (about every 5 s) ---------- */
+  var pollTimer = null;
+  async function poll() {
+    clearTimeout(pollTimer);
+    try {
+      var j = await api.get('state', {}, { tries: loaded ? 2 : 4 });
+      var first = !loaded;
+      loaded = true; loadFailed = false;
+      var s = j.session;
+      var changed = first || JSON.stringify(s) !== JSON.stringify(sess) || JSON.stringify(j.results) !== JSON.stringify(results);
+      if (s && (!sess || sess.sessionId !== s.sessionId)) { sess = s; startSession(s); }
+      else if (!s && sess) { if (saver) saver.stop(); saver = null; L = null; }
+      sess = s;
+      if (j.results) results = mergeResults(j.results);
+      else if (!s || !s.revealStep || s.revealStep === 'coming') results = null;
+      if (s && s.revealStep === 'all' && fullResultsFor !== s.sessionId) loadFullResults(s.sessionId);  // per-phone part (myAverages, myGuess)
+      if (s && view.cup && letters().indexOf(view.cup) < 0) view.cup = null;
+      if (changed) render();
+    } catch (e) {
+      if (!loaded) { loadFailed = true; render(); }
+    }
+    pollTimer = setTimeout(poll, document.hidden ? 15000 : 5000);
+  }
+  function mergeResults(r) {
+    if (results && results.step === 'all' && r.step === 'all' && !r.myAverages && results.myAverages) return Object.assign({}, r, { myAverages: results.myAverages, myGuess: results.myGuess });
+    return r;
+  }
+  function loadFullResults(sid) {
+    fullResultsFor = sid;
+    api.get('results', { phoneId: PHONE, sessionId: sid }, { tries: 4 }).then(function (j) {
+      if (sess && sess.sessionId === sid && j.results) { results = j.results; render(); }
+    }).catch(function () { fullResultsFor = null; });
+  }
+
+  /* ---------- rendering ---------- */
+  function head() {
+    var cs = letters(), done = cs.filter(function (c) { return cupState(c) === 'done'; }).length;
+    return '<h2 class="h">' + esc(sess.name) + '</h2><p class="sec">' + esc(CLV.sectionName(sess.section)) + '</p>' +
+      '<p class="sub" style="margin:0">' + done + ' of ' + cs.length + ' carafes complete · 1 = terrible, 10 = excellent</p>' +
+      '<div class="prog"><i style="width:' + (cs.length ? done / cs.length * 100 : 0) + '%"></i></div>';
+  }
+  function statusText(c) {
+    var st = cupState(c), saving = saver && saver.status(c) === 'saving';
+    if (L && L.refused[c] === 1) return { cls: 'warn', t: 'Not saved: it reached the server after voting closed.' };
+    if (L && L.refused[c]) saving = true;
+    if (st === 'done') return { cls: 'saved', t: 'Complete · ' + (saving ? 'Saving…' : 'saved automatically') };
+    if (st === 'part') return { cls: 'warn', t: 'Not complete: score all ' + dims().length + ' categories to count' + (saving ? ' · Saving…' : '') };
+    return { cls: 'saved', t: saving ? 'Saving…' : '' };
+  }
+  function updateStatusLine() {
+    var el = document.getElementById('cup-status');
+    if (el && view.cup) { var s = statusText(view.cup); el.className = s.cls; el.textContent = s.t; }
+    var cl = document.getElementById('closed-tail');
+    if (cl) cl.outerHTML = closedTail();
+  }
+  function carafeList(xs) {
+    return xs.length === 1 ? 'carafe ' + xs[0] : 'carafes ' + xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1];
+  }
+  /* D37: "Your scores are saved" only when nothing is pending; otherwise name what did not make it in */
+  function closedTail() {
+    var pend = saver ? saver.pending() : [], ref = L ? Object.keys(L.refused).filter(function (k) { return L.refused[k] === 1; }) : [];
+    if (L) Object.keys(L.refused).forEach(function (k) { if (L.refused[k] === 'checking' && pend.indexOf(k) < 0) pend.push(k); });
+    var pc = pend.filter(function (k) { return k !== 'guess'; }), rc = ref.filter(function (k) { return k !== 'guess'; });
+    var t;
+    if (rc.length || ref.indexOf('guess') >= 0) {
+      t = '<span class="warn">' + (rc.length ? (rc.length === 1 ? 'Carafe ' + rc[0] : 'Carafes ' + rc.join(', ')) + ' didn’t make it in: ' + (rc.length === 1 ? 'it' : 'they') + ' reached the server after voting closed, so ' + (rc.length === 1 ? 'it doesn’t' : 'they don’t') + ' count.' : '') +
+        (ref.indexOf('guess') >= 0 ? ' Your guess didn’t make it in.' : '') + '</span>';
+    } else if (pend.length) {
+      t = 'Saving ' + (pc.length ? carafeList(pc) : 'your guess') + '…';
+    } else t = 'Your scores are saved.';
+    return '<span id="closed-tail">' + t + '</span>';
+  }
+  function cupForm(c, dis) {
+    var sc = myCup(c);
+    return dims().map(function (d) {
+      var btns = '';
+      for (var n = 1; n <= 10; n++) btns += '<button class="' + (sc[d.id] === n ? 'on' : '') + '" data-act="set" data-c="' + c + '" data-d="' + esc(d.id) + '" data-v="' + n + '" aria-pressed="' + (sc[d.id] === n) + '"' + (dis ? ' disabled' : '') + '>' + n + '</button>';
+      return '<div class="dim"><div class="dl">' + esc(d.label) + '<em>' + (sc[d.id] ? '' : 'not scored') + '</em></div><div class="row10" role="group" aria-label="' + esc(d.label) + '">' + btns + '</div></div>';
+    }).join('');
+  }
+
+  function render() {
+    renderBody();
+    renderPop();
+  }
+  function renderBody() {
+    var el = document.getElementById('stu'), focusKey = keyOf(document.activeElement);
+    if (!loaded) {
+      el.innerHTML = '<div class="s"><p class="sub">' + (loadFailed ? 'Can’t reach the server yet. Trying again…' : 'Loading…') + '</p></div>';
+      return;
+    }
+    if (!sess) {
+      el.innerHTML = '<div class="s"><h2 class="h">No tasting is open</h2><p class="sub">The professor hasn’t opened voting yet. Keep this page open: the carafes appear here as soon as voting starts.</p><div class="tiles">' +
+        'ABC'.split('').map(function () { return '<div class="tile" style="opacity:.35">' + caf('') + '</div>'; }).join('') + '</div></div>';
+      return;
+    }
+    if (sess.status === 'Revealed') { renderReveal(el); restoreFocus(focusKey); return; }
+    var dis = !isOpen(), cs = letters(), g = L.guess;
+    var h = '<div class="s">' + head();
+    if (dis) h += '<div class="note"><b>Voting is closed.</b> The professor will reveal the results when ready. ' + closedTail() + '</div>';
+    var part0 = cs.filter(function (c) { return cupState(c) !== 'done'; });
+    if (view.mode === 'thanks' && g) {
+      h += '<div class="note done-note"><b>Submitted ✓</b><br>Your scores and your guess are in. You guessed carafe <b>' + esc(g.carafe) + '</b> for Team ' + esc(g.team) + '.' + (dis ? '' : ' You can still change them until voting closes.') +
+        (saver && saver.status('guess') === 'saving' ? ' <span class="saved">Saving…</span>' : '') + '</div>' +
+        (part0.length ? '<p class="warn">Not complete, so not counted: carafe ' + part0.join(', ') + '</p>' : '') +
+        '<div class="btns"><button class="btn alt" data-act="glist">Back to carafes</button></div>';
+    } else if (view.mode === 'guess') {
+      var gt = view.gt != null ? view.gt : g && g.team, gc = view.gc != null ? view.gc : g && g.carafe, ok = gt && gc && !dis, teams = '';
+      for (var t = 1; t <= sess.teamCount; t++) teams += '<button class="chip ' + (gt === t ? 'on' : '') + '" data-act="gteam" data-v="' + t + '" aria-pressed="' + (gt === t) + '"' + (dis ? ' disabled' : '') + '>Team ' + t + '</button>';
+      h += '<h3 class="gq">One last question</h3><p class="sub">Before you submit: which carafe do you think your team made?</p>' +
+        '<div class="field"><span class="fl" id="lbl-team">Your team</span><div class="chips" role="group" aria-labelledby="lbl-team">' + teams + '</div></div>' +
+        '<div class="field"><span class="fl" id="lbl-caf">Your team’s carafe is…</span><div class="tiles" role="group" aria-labelledby="lbl-caf">' +
+        cs.map(function (c) { return '<button class="tile ' + (gc === c ? 'sel' : '') + '" data-act="gcup" data-v="' + c + '" aria-pressed="' + (gc === c) + '" aria-label="Carafe ' + c + '"' + (dis ? ' disabled' : '') + '>' + caf(c) + '</button>'; }).join('') + '</div></div>' +
+        (part0.length && !dis ? '<p class="warn">Not complete yet, so they won’t count: carafe ' + part0.join(', ') + '</p>' : '') +
+        '<div class="btns"><button class="btn alt" data-act="glist">Back to carafes</button><button class="btn gold" data-act="gsubmit"' + (ok ? '' : ' disabled') + '>' + (g ? 'Submit again' : 'Submit') + '</button></div>';
+    } else if (view.cup && cs.indexOf(view.cup) >= 0) {
+      var c = view.cup, i = cs.indexOf(c), st = statusText(c);
+      h += '<div class="dots" aria-hidden="true">' + cs.map(function (x) { return '<b class="' + (cupState(x) === 'done' ? 'd' : '') + ' ' + (x === c ? 'c' : '') + '">' + x + '</b>'; }).join('') + '</div>' +
+        '<div class="cuphead">' + caf(c, 'mini') + '<div><b style="font-size:22px">Carafe ' + c + '</b><br><span id="cup-status" class="' + st.cls + '">' + st.t + '</span></div></div>' + cupForm(c, dis) +
+        '<div class="btns"><button class="btn alt" data-act="cup" data-v="">All carafes</button><button class="btn" data-act="next" data-v="' + i + '">' + (i < cs.length - 1 ? 'Next carafe' : dis ? 'Done' : 'Finish') + '</button></div>';
+    } else {
+      var part = cs.filter(function (c) { return cupState(c) === 'part'; });
+      h += '<p class="sub" style="margin-top:12px">' + (dis ? 'Tap a carafe to see your scores.' : 'Tap a carafe to score it. Score all ' + dims().length + ' categories or it won’t count. You can change scores until voting closes.') + '</p>' +
+        (part.length && !dis ? '<p class="warn">Not complete yet: carafe ' + part.join(', ') + '</p>' : '') +
+        '<div class="tiles">' + cs.map(function (c) { var s = cupState(c); return '<button class="tile ' + s + '" data-act="cup" data-v="' + c + '" aria-label="Carafe ' + c + (s === 'done' ? ', complete' : s === 'part' ? ', not complete' : '') + '">' + caf(c) + '</button>'; }).join('') + '</div>' +
+        (g ? '<div class="note done-note"><b>Submitted ✓</b> · your guess: carafe ' + esc(g.carafe) + ' for Team ' + esc(g.team) + '</div>' : '') +
+        (dis ? '' : '<div class="btns"><button class="btn ' + (g ? 'alt' : 'gold') + '" data-act="guess">' + (g ? 'Change my guess' : 'Finish: guess your carafe and submit') + '</button></div>');
+    }
+    el.innerHTML = h + '</div>';
+    restoreFocus(focusKey);
+  }
+  /* keep keyboard focus on the same button across re-renders */
+  function keyOf(a) { return a && a.dataset && a.dataset.act ? a.dataset.act + '|' + (a.dataset.c || '') + '|' + (a.dataset.d || '') + '|' + (a.dataset.v || '') : null; }
+  function restoreFocus(k) {
+    if (!k) return;
+    var p = k.split('|'), sel = '[data-act="' + p[0] + '"]' + (p[1] ? '[data-c="' + p[1] + '"]' : '') + (p[2] ? '[data-d="' + p[2] + '"]' : '') + (p[3] ? '[data-v="' + p[3] + '"]' : '');
+    var e = null; try { e = document.querySelector('#stu ' + sel); } catch (x) { /* ignore */ }
+    if (e) e.focus({ preventScroll: true });
+  }
+
+  /* Reveal (D18, D25, D30, D32) */
+  function winners() { return (results && results.winners) || []; }
+  function winnerCard() {
+    var xs = winners();
+    return '<div class="win place new">' + caf(xs.map(function (x) { return x.carafe; }).join(''), 'big') +
+      '<h2 class="h" style="margin-top:12px">' + (xs.length > 1 ? 'It’s a tie: carafes ' + xs.map(function (x) { return x.carafe; }).join(' and ') : 'Carafe ' + esc(xs[0].carafe) + ' wins!') + '</h2>' +
+      '<p class="sub">' + xs.map(function (x) { return 'Made by Team ' + esc(x.team); }).join(' · ') + '<br>' + fmt(xs[0].avg) + ' average from ' + esc(xs[0].phones) + ' phones</p></div>';
+  }
+  function renderReveal(el) {
+    var step = sess.revealStep;
+    var h = '<div class="s"><h2 class="h">' + esc(sess.name) + '</h2><p class="sec">' + esc(CLV.sectionName(sess.section)) + '</p>';
+    if (step !== 'winner' && step !== 'all' || !results) {
+      el.innerHTML = h + '<div class="note"><b>Results are coming.</b> Watch the front of the room: the professor is about to reveal the winner.</div><div class="tiles">' +
+        letters().map(function (c) { return '<div class="tile">' + caf(c) + '</div>'; }).join('') + '</div></div>';
+      return;
+    }
+    if (!winners().length) {
+      el.innerHTML = '<div class="s"><h2 class="h">No votes were counted</h2><p class="sub">No carafe was completely scored in this session, so there is no winner.</p></div>';
+      return;
+    }
+    h += winnerCard();
+    if (step === 'all') {
+      var g = results.myGuess, gs = results.guessStats;
+      if (g) h += '<div class="note ' + (g.correct ? 'done-note' : '') + '"><b>Your guess:</b> carafe ' + esc(g.carafe) + ' for Team ' + esc(g.team) + '. Team ' + esc(g.team) + '’s carafe was <b>' + esc(g.actualCarafe) + '</b>: ' + (g.correct ? 'you got it right!' : 'not this time.') + '</div>';
+      if (gs && gs.total) h += '<p class="sub">' + esc(gs.correct) + ' of ' + esc(gs.total) + ' students guessed their own team’s carafe.</p>';
+      var mine = results.myAverages || localAverages();
+      if (results.ranking) {
+        h += '<h3 style="margin:22px 0 4px">All carafes</h3><table class="res"><thead><tr><th>#</th><th>Carafe</th><th>Team</th><th class="r">Score</th><th class="r">You</th></tr></thead><tbody>' +
+          results.ranking.map(function (x) {
+            return '<tr><td>' + esc(x.rankLabel != null ? x.rankLabel : x.avg == null ? '' : (x.tie ? '=' : '') + x.rank) + '</td><td><b>' + esc(x.carafe) + '</b></td><td>Team ' + esc(x.team) + '</td><td class="r">' + fmt(x.avg) + '</td><td class="r">' + (mine[x.carafe] != null ? Number(mine[x.carafe]).toFixed(1) : '–') + '</td></tr>';
+          }).join('') + '</tbody></table><p class="small">Only completely scored carafes count.</p>';
+      }
+    }
+    el.innerHTML = h + '</div>';
+  }
+  function localAverages() {
+    var out = {};
+    letters().forEach(function (c) {
+      if (cupState(c) !== 'done') return;
+      var sc = myCup(c); out[c] = dims().reduce(function (a, d) { return a + sc[d.id]; }, 0) / dims().length;
+    });
+    return out;
+  }
+  /* winner pop-up over whatever screen the student is on (D30) */
+  function renderPop() {
+    var el = document.getElementById('pop');
+    var show = sess && sess.status === 'Revealed' && (sess.revealStep === 'winner' || sess.revealStep === 'all') && results && winners().length && L && !L.popDone;
+    if (!show) { el.innerHTML = ''; return; }
+    if (el.innerHTML) return;
+    el.innerHTML = '<div class="pop" role="dialog" aria-modal="true" aria-labelledby="pop-t"><div class="box"><p class="lead" id="pop-t">And the winner is…</p>' + winnerCard() +
+      '<div class="btns" style="margin-top:8px"><button class="btn gold" data-act="popclose" id="pop-close">See all carafes</button></div></div></div>';
+    window.scrollTo(0, 0);
+    document.getElementById('pop-close').focus({ preventScroll: true });
+  }
+
+  /* ---------- actions ---------- */
+  function leaveCup() { if (view.cup && saver) saver.flush(view.cup); }
+  var A = {
+    set: function (v, b) {
+      if (!isOpen()) return;
+      var c = b.dataset.c, d = b.dataset.d;
+      (L.scores[c] = L.scores[c] || {})[d] = +v;
+      L.dirty[c] = 1; delete L.refused[c]; persist();
+      saver.queue(c, 'saveCarafe', { carafe: c, scores: Object.assign({}, L.scores[c]) });
+    },
+    cup: function (v) { leaveCup(); view.cup = v || null; view.mode = null; window.scrollTo(0, 0); },
+    next: function (v) {
+      leaveCup();
+      var cs = letters(), i = +v;
+      var rest = cs.slice(i + 1).concat(cs.slice(0, i)).find(function (c) { return cupState(c) !== 'done'; });
+      if (i < cs.length - 1) view.cup = rest || cs[i + 1];
+      else { view.cup = null; if (isOpen()) { view.mode = 'guess'; view.gt = null; view.gc = null; } }
+      window.scrollTo(0, 0);
+    },
+    guess: function () { leaveCup(); view.mode = 'guess'; view.cup = null; view.gt = null; view.gc = null; window.scrollTo(0, 0); },
+    gteam: function (v) { view.gt = +v; },
+    gcup: function (v) { view.gc = v; },
+    gsubmit: function () {
+      var g = L.guess, t = view.gt != null ? view.gt : g && g.team, c = view.gc != null ? view.gc : g && g.carafe;
+      if (!isOpen() || !t || !c) return;
+      L.guess = { team: t, carafe: c }; L.dirty.guess = 1; delete L.refused.guess; persist();
+      saver.queue('guess', 'saveGuess', { team: t, carafe: c }, 0);
+      saver.flushAll();
+      view.mode = 'thanks'; window.scrollTo(0, 0);
+    },
+    glist: function () { view.mode = null; view.cup = null; },
+    popclose: function () { L.popDone = true; persist(); }
+  };
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-act]');
+    if (!b || b.disabled || !A[b.dataset.act] || !sess) return;
+    A[b.dataset.act](b.dataset.v, b);
+    render();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && document.querySelector('#pop .pop')) { A.popclose(); render(); }
+  });
+  /* leaving the page or switching app: send what is not confirmed yet so it survives (D35) */
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { if (saver) saver.beaconAll(); }
+    else { if (saver) saver.flushAll(); poll(); }
+  });
+  window.addEventListener('pagehide', function () { if (saver) saver.beaconAll(); });
+
+  CLV.student = { phoneId: PHONE, debug: function () { return { sess: sess, results: results, L: L, pending: saver && saver.pending(), view: view }; } };
+  render();
+  poll();
+})();
+</script>
+</body>
+</html>
