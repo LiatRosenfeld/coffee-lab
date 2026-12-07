@@ -69,13 +69,45 @@
     return j;
   }
 
+  /* Per-attempt timeouts. An attempt that runs out is aborted (AbortController) and retried with backoff.
+     Evidence (QA, 2026-12-07, DEV Apps Script under concurrency): 1-10 % of requests are sent and then get
+     0 bytes forever, never a late answer; successful ones take p50 ~1.0 s, p95 ~1.4 s, worst seen ~8.5 s
+     (one poll 23.7 s, rare). With the old 25-30 s per attempt a stalled call cost 25-30 s before its retry.
+     - STUDENT_TIMEOUT_MS (10 s): state polls, mine, results. Reads: aborting and retrying is harmless.
+     - SAVE_TIMEOUT_MS (20 s): the save queue's saveCarafe/saveGuess sends. Saves have been seen up to
+       ~17 s (Phase 2 load test) and ~8.5 s (Phase 4); 20 s still leaves about 2 tries for a stalled save
+       inside the 30 s D37 window.
+       Aborting does NOT stop the server: the aborted save may still be running there.
+       Retrying the SAME version is harmless: same sentAt, and an ok answer with stale:true counts as saved.
+       Retrying with a NEWER version (the student edited meanwhile) can race a slow older save still running
+       on the server: writeEntry_ (src/server/Code.js) reads, compares sentAt, then writes, with no lock, so
+       an older save that read the entry before the newer one was written can overwrite it afterwards.
+       A longer save timeout keeps this rare; it is not impossible. Every version the copy job (each minute;
+       also adminClose, sweep, reveal 'coming') finds is appended to the Sheet as its own row, and mine, the
+       board and Core.buildResults take the latest by sentAt over Sheet rows plus the fast store. So the
+       newer scores are lost only if the old write lands before any copy has picked up the newer entry.
+     - ADMIN_TIMEOUT_MS (30 s): default for professor calls (op admin*); they can wait up to 20 s for the
+       lock. adminRevealStep 'coming' passes its own 70 s (it waits ~35 s server-side). */
+  var STUDENT_TIMEOUT_MS = 10000;
+  var SAVE_TIMEOUT_MS = 20000;
+  var ADMIN_TIMEOUT_MS = 30000;
+  CLV.STUDENT_TIMEOUT_MS = STUDENT_TIMEOUT_MS;
+  CLV.SAVE_TIMEOUT_MS = SAVE_TIMEOUT_MS;
+  CLV.ADMIN_TIMEOUT_MS = ADMIN_TIMEOUT_MS;
+  function defaultTimeout(op) {
+    if (/^admin/.test(op)) return ADMIN_TIMEOUT_MS;
+    if (op === 'saveCarafe' || op === 'saveGuess') return SAVE_TIMEOUT_MS;
+    return STUDENT_TIMEOUT_MS;
+  }
+
   var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
   function backoff(attempt) { return Math.min(15000, 1000 * Math.pow(2, attempt)) * (0.75 + Math.random() * 0.5); }
 
-  /* call(method, op, data, {tries, timeout, retryOn}) — retries retryable failures with backoff */
+  /* call(method, op, data, {tries, timeout, retryOn}) — retries retryable failures with backoff;
+     timeout defaults by op: ADMIN_TIMEOUT_MS, SAVE_TIMEOUT_MS or STUDENT_TIMEOUT_MS */
   async function call(method, op, data, opts) {
     opts = opts || {};
-    var tries = opts.tries || 3, timeout = opts.timeout || 25000, last;
+    var tries = opts.tries || 3, timeout = opts.timeout || defaultTimeout(op), last;
     for (var i = 0; i < tries; i++) {
       try { return await once(method, op, data, timeout); }
       catch (e) {
@@ -163,7 +195,7 @@
       var body = bodyOf(it);
       onChange(it.key, 'saving');
       try {
-        await once('POST', it.op, body, 30000);
+        await once('POST', it.op, body, SAVE_TIMEOUT_MS);
         it.inflight = false; it.attempt = 0; it.full = 0; it.error = '';
         it.okVer = Math.max(it.okVer, ver);
         if (it.ver !== it.okVer) { send(it); return; }
