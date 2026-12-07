@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Coffee Lab Voting · Professor</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <h1>Coffee Lab Voting</h1>
+  <span class="tag" id="tag">Professor</span>
+  <span class="sp"></span>
+  <button class="tb" id="reset" data-act="reset" hidden>Reset practice data</button>
+</header>
+<div class="msg" id="msg" role="status" aria-live="polite"></div>
+<main class="wrap wide">
+  <div id="main"><p class="sub">Loading…</p></div>
+  <div id="past"></div>
+  <div id="secs"></div>
+</main>
+<script src="config.js"></script>
+<script src="mock.js"></script>
+<script src="api.js"></script>
+<script src="qr.js"></script>
+<script>
+/* Professor page (docs/UX.md "Professor flow"; prototype/index.html). Every call is a POST with the admin key (docs/API.md).
+   The key comes once from the secret admin link's #fragment, is kept in this browser's storage and removed from the address bar. */
+(function () {
+  'use strict';
+  var esc = CLV.esc, caf = CLV.caf, fmt = CLV.fmt, api = CLV.api, store = CLV.store;
+  var DEFAULT_DIMS = ['Fragrance', 'Acidity', 'Flavor', 'Body', 'Aftertaste', 'Balance'];
+  var LET = 'ABCDEFGHIJKLMNO';
+
+  /* ---------- admin key ---------- */
+  var KEY = (function () {
+    var h = location.hash.replace(/^#/, ''), k = '';
+    if (h) {
+      var m = /(?:^|&)key=([^&]+)/.exec(h);
+      try { k = decodeURIComponent(m ? m[1] : h); } catch (e) { k = ''; }   // a damaged link: ask for it again
+      try { localStorage.setItem('clv-admin-key', k); } catch (e) { /* keep in memory */ }
+      history.replaceState(null, '', location.pathname + location.search);
+    }
+    /* kept in localStorage (not sessionStorage) on purpose, so the professor doesn't have to reopen the secret link every time */
+    if (!k) { try { k = localStorage.getItem('clv-admin-key') || ''; } catch (e) { /* none */ } }
+    if (!k && CLV.isMock) k = window.CLV_MOCK.adminKey;
+    return k;
+  })();
+  /* opening the admin link in a tab that already shows this page only changes the #fragment: start again */
+  window.addEventListener('hashchange', function () { if (location.hash.length > 1) location.reload(); });
+  if (CLV.isMock) {
+    document.getElementById('tag').textContent = 'Professor · practice mode, data stays in this browser';
+    document.getElementById('reset').hidden = false;
+  }
+
+  /* ---------- state ---------- */
+  var sections = [], problems = [], past = [], pastSec = 'all';
+  var collecting = false;  // "Start the reveal" waits for late saves (up to ~35 s, API.md)
+  var cur = null;          // current sessionId on this page, or null = New session screen
+  var board = null;        // adminBoard answer for cur
+  var mapping = null;      // [{team, carafe}] being edited (Draft)
+  var lastDims = null;     // from the last board, used only if adminSections has no dimensions
+  var activeDims = null;   // adminSections.dimensions: the categories a new session will snapshot (D4)
+  var setup = { name: 'Design Competition Score', n: 8, sec: null };
+  var busy = false, fatal = '';
+
+  var setMsg = function (t, bad) { var m = document.getElementById('msg'); m.textContent = t || ''; m.className = 'msg' + (bad ? ' bad' : ''); };
+  function call(op, data, opts) {
+    return api.post(op, Object.assign({ key: KEY }, data || {}), opts).then(function (j) { setMsg(''); return j; }, function (e) {
+      if (e.code === 'forbidden') { fatal = 'forbidden'; renderAll(); }
+      throw e;
+    });
+  }
+  var ERR = {
+    conflict: 'Another session is already open. Close it first (find it under Past sessions).',
+    bad_state: 'That step isn’t possible now. The board is refreshed.', server_error: 'The server had a problem. Try again in a moment.',
+    store_full: 'The server is full for the moment. Try again in a minute.',
+    not_draft: 'Voting already opened, so the letters can’t change any more.',
+    network: 'Can’t reach the server. Check the Wi-Fi and try again.', timeout: 'The server is slow to answer. Try again.',
+    busy: 'The server is busy. Try again in a moment.', bad_request: 'That wasn’t accepted. Check what you typed and try again.', not_found: 'That session no longer exists.'
+  };
+  var errText = function (e) { return ERR[e && e.code] || 'Something went wrong (' + (e && e.code || 'error') + '). Try again.'; };
+
+  /* ---------- loading ---------- */
+  async function loadSections() {
+    var j = await call('adminSections', {}, { tries: 4 });
+    problems = j.problems || [];
+    activeDims = Array.isArray(j.dimensions) && j.dimensions.length ? j.dimensions : null;
+    sections = (j.sections || []).filter(function (x) { return x.active !== false; });   // server order: by number (API.md item 13)
+    if (!sections.some(function (x) { return x.sectionId === setup.sec; })) setup.sec = sections[0] ? sections[0].sectionId : null;
+  }
+  async function loadPast() {
+    var j = await call('adminPastSessions', pastSec === 'all' ? {} : { sectionId: pastSec }, { tries: 4 });
+    past = j.sessions || [];
+  }
+  async function loadBoard() {
+    if (!cur) { board = null; return; }
+    var j = await call('adminBoard', { sessionId: cur }, { tries: 3 });
+    if (j.session.sessionId !== cur) return;
+    board = j;
+    lastDims = j.session.dimensions;
+    if (j.session.status === 'Draft' && !mapping) mapping = (j.session.mapping || []).map(function (x) { return { team: +x.team, carafe: x.carafe }; });
+    if (j.session.status !== 'Draft') mapping = null;
+  }
+  /* which session this page shows: the one picked here before, else the newest that isn't finished */
+  async function pickCurrent() {
+    var saved = store.get('clv-admin-cur');
+    if (saved && saved.sid) { cur = saved.sid; return; }
+    var since = saved && saved.at || 0;   // "Start a new session" / "Back" was pressed here at this time
+    var all = (await call('adminPastSessions', {}, { tries: 4 })).sessions || [];
+    all.sort(function (a, b) { return (b.createdAt || 0) - (a.createdAt || 0); });
+    var unfinished = function (s) { return s.status === 'Open' || s.status === 'Closed' || s.status === 'Draft' || (s.status === 'Revealed' && s.revealStep !== 'all'); };
+    var open = all.find(function (s) { return s.status === 'Open'; });
+    var live = all.find(function (s) { return unfinished(s) && (s.createdAt || 0) > since; });
+    if (open) { cur = open.sessionId; return; }
+    if (live) { cur = live.sessionId; }
+  }
+  function setCur(sid) { cur = sid; board = null; mapping = null; store.set('clv-admin-cur', { sid: sid, at: CLV.now() }); }
+
+  async function start() {
+    if (!KEY) { fatal = 'nokey'; renderAll(); return; }
+    try {
+      await loadSections();
+      await pickCurrent();
+      await Promise.all([loadBoard(), loadPast()]);
+    } catch (e) {
+      if (fatal) return;
+      if (e.code === 'not_found') { setCur(null); }
+      else { setMsg(errText(e) + ' Retrying…', true); setTimeout(start, 4000); return; }
+    }
+    renderAll();
+    schedulePoll();
+  }
+
+  var pollT = null, tickT = null;
+  function schedulePoll() {
+    clearTimeout(pollT);
+    var st = board && board.session.status;
+    var ms = st === 'Open' ? 5000 : st === 'Closed' || st === 'Revealed' ? 8000 : 0;
+    if (!ms || fatal) return;
+    pollT = setTimeout(async function () {
+      try { await loadBoard(); renderMain(); }
+      catch (e) { if (!fatal) setMsg('Live board: can’t reach the server, trying again…', true); }
+      schedulePoll();
+    }, document.hidden ? 20000 : ms);
+  }
+  clearInterval(tickT);
+  tickT = setInterval(function () { var el = document.getElementById('ago'); if (el && board) el.textContent = agoText(board.lastVoteAt); }, 1000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && board) { loadBoard().then(renderMain).catch(function () {}); schedulePoll(); } });
+
+  /* ---------- rendering ---------- */
+  function secById(id) { return sections.find(function (x) { return x.sectionId === id; }); }
+  function secIdOf(sec) {
+    if (!sec) return null;
+    if (sec.sectionId) return sec.sectionId;
+    var s = sections.find(function (x) { return String(x.number).trim() === String(sec.number).trim(); });
+    return s ? s.sectionId : null;
+  }
+  function secSpan(sec) {
+    var id = secIdOf(sec);
+    return '<span' + (id ? ' data-secid="' + esc(id) + '"' : '') + '>' + esc(CLV.sectionName(sec)) + '</span>';
+  }
+  var dis = function () { return busy ? ' disabled' : ''; };
+
+  function renderAll() { renderMain(); renderPast(); renderSecs(); }
+
+  function renderMain() {
+    var el = document.getElementById('main');
+    if (fatal) {
+      el.innerHTML = '<h2 class="h">Open your secret admin link</h2><p class="sub">' + (fatal === 'forbidden'
+        ? 'This browser’s saved admin link no longer works. Open the secret admin link again (the one you keep private).'
+        : 'This page needs the secret admin link, the one that ends in a long code after “#”. Open that link once on this device and it will be remembered.') + '</p>';
+      document.getElementById('past').innerHTML = ''; document.getElementById('secs').innerHTML = '';
+      if (fatal === 'forbidden') store.del('clv-admin-key');
+      return;
+    }
+    var a = document.activeElement;
+    if (a && el.contains(a) && /^(INPUT|SELECT)$/.test(a.tagName)) return;  // don't disturb typing
+    var s = board && board.session;
+    if (s && s.section && !s.section.sectionId && s.sectionId) s.section.sectionId = s.sectionId;
+    if (!cur || !s) el.innerHTML = renderSetup();
+    else if (s.status === 'Draft') el.innerHTML = renderMapping(s);
+    else el.innerHTML = renderLive(s);
+  }
+
+  function renderSetup() {
+    var src = activeDims || lastDims, dl = src ? src.map(function (d) { return d.label; }) : DEFAULT_DIMS;
+    return '<h2 class="h">New tasting session</h2><p class="sub">Set it up, then check the secret carafe letters.</p>' +
+      '<div class="card"><div class="field"><span class="fl" id="lbl-sec">Lab section</span><div class="chips" role="group" aria-labelledby="lbl-sec">' +
+      sections.map(function (x) { return '<button class="chip ' + (setup.sec === x.sectionId ? 'on' : '') + '" data-act="psec" data-v="' + esc(x.sectionId) + '" aria-pressed="' + (setup.sec === x.sectionId) + '"><span data-secid="' + esc(x.sectionId) + '">' + esc(CLV.sectionName(x)) + '</span></button>'; }).join('') +
+      '</div><span class="small">Each section has its own votes, winner and history. <button class="chip" data-act="gosecs" style="margin-top:4px">Edit section numbers</button></span></div>' +
+      '<div class="field"><label for="p-name">Session name</label><input id="p-name" value="' + esc(setup.name) + '" maxlength="60"></div>' +
+      '<div class="field"><span class="fl" id="lbl-n">Number of teams</span><div class="stp" role="group" aria-labelledby="lbl-n"><button data-act="pn" data-v="-1" aria-label="Fewer teams">−</button><output aria-live="polite">' + setup.n + '</output><button data-act="pn" data-v="1" aria-label="More teams">+</button></div></div>' +
+      '<div class="field"><span class="fl">Categories scored in this session' + (activeDims ? '' : ' (example)') + '</span><div class="chips">' + dl.map(function (d) { return '<span class="chip">' + esc(d) + '</span>'; }).join('') + '</div>' +
+      '<span class="small">Scored 1 (terrible) to 10 (excellent). A carafe counts only when all categories are scored. You can change this list in the Sheet; each session keeps the list it started with.</span></div>' +
+      '<button class="btn" data-act="mkmap"' + (setup.sec ? dis() : ' disabled') + '>Next: shuffle carafe letters</button></div>';
+  }
+
+  function mapState() {
+    var used = {};
+    mapping.forEach(function (m) { if (m.carafe) used[m.carafe] = (used[m.carafe] || 0) + 1; });
+    var dup = Object.keys(used).filter(function (c) { return used[c] > 1; });
+    return { used: used, dup: dup, ok: mapping.every(function (m) { return m.carafe; }) && !dup.length };
+  }
+  function renderMapping(s) {
+    if (!mapping) mapping = (s.mapping || []).map(function (x) { return { team: +x.team, carafe: x.carafe }; });
+    var cs = s.carafes || LET.slice(0, s.teamCount).split(''), ms = mapState();
+    return '<h2 class="h">Secret carafe letters</h2><p class="sec">' + esc(s.name) + ' · ' + secSpan(s.section) + '</p><p class="sub">The app shuffled them. Only you see this; students see carafe letters only, never team numbers. Change any letter if you need to.</p><div class="card">' +
+      mapping.map(function (m) {
+        var tm = esc(m.team);
+        return '<div class="maprow"><label for="map-' + tm + '"><b>Team ' + tm + '</b></label><select id="map-' + tm + '" data-t="' + tm + '" class="' + (ms.used[m.carafe] > 1 ? 'bad' : '') + '"><option value="">–</option>' +
+          cs.map(function (c) { return '<option' + (m.carafe === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') + '</select></div>';
+      }).join('') +
+      (ms.dup.length ? '<p class="warn">Carafe ' + esc(ms.dup.join(', ')) + ' is given to two teams.</p>' : '') +
+      '<div class="btns"><button class="btn alt" data-act="shuffle"' + dis() + '>Shuffle again</button></div><div class="btns"><button class="btn alt" data-act="back"' + dis() + '>Back</button><button class="btn" data-act="open"' + (ms.ok && !busy ? '' : ' disabled') + '>Open voting</button></div></div>';
+  }
+
+  function agoText(t) {
+    if (!t) return '–';
+    var s = Math.max(0, Math.round((CLV.now() - t) / 1000));
+    return s < 5 ? 'now' : s < 120 ? s + 's' : Math.round(s / 60) + ' min';
+  }
+  function studentUrl() {
+    var u = new URL(location.protocol === 'file:' ? 'index.html' : './', location.href);
+    u.hash = '';
+    if (CLV.isMock && CLV_CONFIG.apiUrl) u.search = '?mock=1'; else u.search = '';
+    return u.toString();
+  }
+  function renderLive(s) {
+    var rk = board.ranking || [], lead = board.winners || rk.filter(function (x) { return x.rank === 1 && x.avg != null; }), step = s.revealStep || '';
+    var st = s.status === 'Open' ? 'Voting open' : s.status === 'Closed' ? 'Voting closed' : step === 'coming' ? 'Ready to reveal' : step === 'winner' ? 'Winner revealed' : 'All results revealed';
+    var btn = s.status === 'Open' ? '<button class="btn" data-act="close"' + dis() + '>Close voting</button>'
+      : s.status === 'Closed' && collecting ? '<button class="btn gold" disabled>Collecting the last saves…</button>'
+      : s.status === 'Closed' ? '<button class="btn gold" data-act="reveal"' + dis() + '>Start the reveal</button><button class="btn alt" data-act="reopen"' + dis() + '>Reopen voting</button>'
+      : step === 'coming' ? '<button class="btn gold" data-act="rstep" data-v="winner"' + dis() + '>Show the winner</button>'
+      : step === 'winner' ? '<button class="btn gold" data-act="rstep" data-v="all"' + dis() + '>Show all results</button>'
+      : '<button class="btn" data-act="archive"' + dis() + '>Start a new session</button>';
+    var g = board.guesses || { total: 0, correct: 0 }, url = studentUrl();
+    return '<h2 class="h">' + esc(s.name) + '</h2><p class="sec">' + secSpan(s.section) + '</p><p class="sub">' + st + (s.status === 'Open' && CLV.isMock ? ' · practice mode: simulated phones vote every few seconds' : '') + '</p>' +
+      '<div class="pgrid"><div class="card"><div class="stats"><div><b>' + esc(board.phonesVoted || 0) + '</b><small>phones voted</small></div><div><b>' + (lead.length ? lead.map(function (x) { return esc(x.carafe); }).join('=') : '–') + '</b><small>' + (lead.length > 1 ? 'tied for first' : 'leading carafe') + '</small></div>' +
+      '<div><b>' + (lead.length ? fmt(lead[0].avg) : '–') + '</b><small>top average</small></div><div><b id="ago">' + agoText(board.lastVoteAt) + '</b><small>last vote</small></div></div>' +
+      (collecting ? '<p class="small" style="margin:0 0 8px">Phones that were still saving when you closed voting have up to 30 seconds to finish. The reveal starts by itself in a moment.</p>' : '') +
+      (s.status === 'Revealed' ? '<p class="small" style="margin:0 0 8px">' + (step === 'coming' ? 'Phones show “Results are coming”. Tap “Show the winner” when you are ready.' : step === 'winner' ? 'Phones now show the winner.' : 'Phones now show the winner and all results.') + '</p>' : '') +
+      rk.map(function (x) {
+        return '<div class="br ' + (x.rank === 1 && x.avg != null ? 'lead' : '') + '"><span class="rk">' + esc(x.rankLabel != null ? x.rankLabel : x.avg == null ? '' : (x.tie ? '=' : '') + x.rank) + '</span><b class="lt">' + esc(x.carafe) + '</b><span class="tm">Team ' + esc(x.team) + '</span><div class="track"><i style="width:' + ((x.avg || 0) * 10) + '%"></i></div><b>' + fmt(x.avg) + '</b><small>' + esc(x.phones || 0) + ' ph</small></div>';
+      }).join('') +
+      '<p class="small">Only completely scored carafes count. Own-carafe guesses: ' + esc(g.total) + ' submitted, ' + esc(g.correct) + ' correct.</p>' +
+      '<div class="btns">' + btn + '</div></div>' +
+      '<div class="card" style="text-align:center"><b>Students scan to vote</b>' + CLV.qrSvg(url, 'QR code for the student link') + '<p class="link"><a href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(url.replace(/^https?:\/\//, '')) + '</a></p><p class="small">One permanent link: it always shows the session that is open.</p></div></div>';
+  }
+
+  function dateText(t) { return t ? new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : ''; }
+  function renderPast() {
+    if (fatal) return;
+    var rows = past.filter(function (p) { return p.status !== 'Draft' && p.sessionId !== cur; });
+    var chips = [['all', 'All sections']].concat(sections.map(function (x) { return [x.sectionId, CLV.sectionName(x)]; }));
+    document.getElementById('past').innerHTML = '<h3 style="margin:28px 0 6px">Past sessions</h3><div class="chips" style="margin-bottom:8px">' +
+      chips.map(function (c) { return '<button class="chip ' + (pastSec === c[0] ? 'on' : '') + '" data-act="psf" data-v="' + esc(c[0]) + '" aria-pressed="' + (pastSec === c[0]) + '">' + (c[0] === 'all' ? 'All sections' : '<span data-secid="' + esc(c[0]) + '">' + esc(c[1]) + '</span>') + '</button>'; }).join('') +
+      '</div><div class="scroll"><table class="res past"><thead><tr><th>Session</th><th>Date</th><th>Winner</th><th class="r">Score</th><th class="r">Phones</th><th><span class="sr">Board</span></th></tr></thead><tbody>' +
+      (rows.length ? rows.map(function (p) {
+        var w = p.winners || [];
+        var win = w.length ? (w.length > 1 ? 'Tie: ' : '') + w.map(function (x) { return 'Carafe ' + esc(x.carafe) + ' · Team ' + esc(x.team); }).join(' = ') : p.status === 'Revealed' ? 'No votes' : p.status === 'Open' ? 'Voting open' : p.status === 'Closed' ? 'Not revealed yet' : '';
+        return '<tr><td>' + esc(p.name) + ' · ' + secSpan(p.section) + '</td><td>' + esc(dateText(p.createdAt)) + '</td><td>' + win + '</td><td class="r">' + (w.length ? fmt(w[0].avg) : '–') + '</td><td class="r">' + (w.length ? esc(w[0].phones) : '–') + '</td>' +
+          '<td><button class="chip" data-act="view" data-v="' + esc(p.sessionId) + '" aria-label="Show the board of this session">View</button></td></tr>';
+      }).join('') : '<tr><td colspan="6">No past sessions for this section yet.</td></tr>') + '</tbody></table></div>';
+  }
+
+  function renderSecs() {
+    if (fatal) return;
+    var curSec = board && board.session ? secIdOf(board.session.section) : null;
+    var a = document.activeElement, box = document.getElementById('secs');
+    if (a && box.contains(a) && a.tagName === 'INPUT') return;
+    box.innerHTML = '<div class="card" style="margin-top:20px" id="secs-card"><h3 style="margin:0 0 4px">Lab sections (' + sections.length + ')</h3><p class="small" style="margin:0 0 12px">Set each section’s number as your course lists it (for example 01, 05 or 80), and an optional note such as the day and time. Both show on students’ phones and in the history.' + (curSec ? ' The section of the current session is outlined in gold.' : '') + '</p>' +
+      (problems.length ? '<p class="warn">The Sheet needs a fix: ' + problems.map(esc).join(' · ') + '</p>' : '') +
+      '<div class="secrow small" aria-hidden="true"><span>Number</span><span>Note (optional)</span><span></span></div>' +
+      sections.map(function (x) {
+        var lock = x.hasSessions || sections.length < 2;
+        return '<div class="secrow' + (x.sectionId === curSec ? ' cur' : '') + '"><input data-id="' + esc(x.sectionId) + '" data-f="number" value="' + esc(x.number) + '" maxlength="3" inputmode="numeric" aria-label="Section number">' +
+          '<input data-id="' + esc(x.sectionId) + '" data-f="note" value="' + esc(x.note || '') + '" maxlength="40" placeholder="e.g. Thu 2pm" aria-label="Note for section ' + esc(x.number) + '">' +
+          '<button class="chip" data-act="delsec" data-v="' + esc(x.sectionId) + '"' + (lock ? ' disabled title="Has sessions, so it can’t be removed"' : '') + ' aria-label="Remove section ' + esc(x.number) + '">✕</button></div>';
+      }).join('') +
+      '<div class="btns" style="margin-top:8px"><button class="btn alt" data-act="addsec"' + dis() + '>Add a section</button></div><p class="small">A section that already has sessions can’t be removed, so its history stays intact.</p></div>';
+  }
+
+  /* ---------- actions ---------- */
+  var mapT = null;
+  function saveMapping() {
+    clearTimeout(mapT);
+    if (!mapping || !mapState().ok) return Promise.resolve();
+    var sid = cur, m = mapping.map(function (x) { return { team: x.team, carafe: x.carafe }; });
+    return call('adminSetMapping', { sessionId: sid, mapping: m }, { tries: 3 });
+  }
+  async function act(fn) {
+    if (busy) return;
+    busy = true; renderMain();
+    try { await fn(); }
+    catch (e) {
+      if (fatal) return;
+      setMsg(errText(e), true);
+      try { await loadBoard(); } catch (x) { /* keep */ }
+    } finally { busy = false; renderAll(); schedulePoll(); }
+  }
+  var A = {
+    reset: function () { if (confirm('Reset all practice data in this browser?')) { window.CLV_MOCK.reset(); store.del('clv-admin-cur'); location.reload(); } },
+    psec: function (v) { setup.sec = v; renderMain(); },
+    pn: function (v) { setup.n = Math.max(2, Math.min(15, setup.n + +v)); renderMain(); },
+    gosecs: function () { document.getElementById('secs-card').scrollIntoView({ behavior: 'smooth' }); },
+    mkmap: function () {
+      var nm = document.getElementById('p-name');
+      setup.name = (nm && nm.value.trim()) || 'Design Competition Score';
+      if (/^[=+\-@]/.test(setup.name)) { setMsg('The session name can’t start with = + - or @.', true); return; }
+      return act(async function () {
+        var j = await call('adminCreateSession', { sectionId: setup.sec, name: setup.name, teamCount: setup.n }, { tries: 2, retryOn: function (e) { return e.code === 'busy'; } });
+        setCur(j.session.sessionId);
+        mapping = (j.mapping || []).map(function (x) { return { team: +x.team, carafe: x.carafe }; });
+        board = { session: Object.assign({}, j.session, { status: 'Draft', mapping: mapping }), ranking: [], phonesVoted: 0 };
+        lastDims = j.session.dimensions || lastDims;
+        await loadSections();
+      });
+    },
+    shuffle: function () {
+      return act(async function () {
+        clearTimeout(mapT);
+        var j = await call('adminShuffle', { sessionId: cur }, { tries: 3 });
+        mapping = (j.mapping || []).map(function (x) { return { team: +x.team, carafe: x.carafe }; });
+      });
+    },
+    back: function () { setCur(null); renderAll(); },
+    open: function () {
+      return act(async function () {
+        await saveMapping();
+        await call('adminOpen', { sessionId: cur }, { tries: 3 });
+        mapping = null; await loadBoard();
+      });
+    },
+    close: function () { return act(async function () { await call('adminClose', { sessionId: cur }, { tries: 3 }); await loadBoard(); }); },
+    reopen: function () { return act(async function () { await call('adminOpen', { sessionId: cur }, { tries: 3 }); await loadBoard(); }); },
+    reveal: function () {
+      return act(async function () {
+        collecting = true; renderMain();
+        try { await call('adminRevealStep', { sessionId: cur, step: 'coming' }, { tries: 3, timeout: 70000 }); }
+        finally { collecting = false; }
+        await loadBoard();
+      });
+    },
+    rstep: function (v) { return act(async function () { await call('adminRevealStep', { sessionId: cur, step: v }, { tries: 3 }); await loadBoard(); }); },
+    archive: function () { return act(async function () { setCur(null); await loadPast(); }); },
+    view: function (v) { return act(async function () { setCur(v); await loadBoard(); await loadPast(); window.scrollTo(0, 0); }); },
+    psf: function (v) { pastSec = v; return act(loadPast); },
+    addsec: function () {
+      var nums = sections.map(function (x) { return parseInt(x.number, 10); }).filter(function (n) { return !isNaN(n); });
+      var num = String(Math.min(999, nums.length ? Math.max.apply(null, nums) + 1 : sections.length + 1));
+      var order = sections.reduce(function (m, x) { return Math.max(m, x.order || 0); }, 0) + 1;
+      return act(async function () { await call('adminSaveSection', { number: num, note: '', order: order, active: true }, { tries: 2, retryOn: function (e) { return e.code === 'busy'; } }); await loadSections(); });
+    },
+    delsec: function (v) {
+      var x = secById(v); if (!x) return;
+      return act(async function () {
+        await call('adminSaveSection', { sectionId: x.sectionId, number: String(x.number).trim(), note: String(x.note || '').trim(), order: typeof x.order === 'number' ? x.order : undefined, active: false }, { tries: 3 });
+        await loadSections();
+        if (pastSec === v) { pastSec = 'all'; await loadPast(); }
+      });
+    }
+  };
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-act]');
+    if (!b || b.disabled || !A[b.dataset.act]) return;
+    A[b.dataset.act](b.dataset.v, b);
+  });
+  document.addEventListener('input', function (e) {
+    var t = e.target;
+    if (t.id === 'p-name') setup.name = t.value;
+    if (t.dataset.f) {
+      var x = secById(t.dataset.id); if (!x) return;
+      x[t.dataset.f] = t.value;
+      document.querySelectorAll('[data-secid="' + x.sectionId + '"]').forEach(function (el) { el.textContent = CLV.sectionName(x); });
+    }
+  });
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (t.dataset.t && mapping) {
+      var m = mapping.find(function (z) { return z.team === +t.dataset.t; }); if (m) m.carafe = t.value;
+      t.blur(); renderMain();
+      mapT = setTimeout(function () { saveMapping().catch(function (x) { setMsg(errText(x), true); }); }, 600);
+    }
+    if (t.dataset.f) {
+      var x = secById(t.dataset.id); if (!x) return;
+      if (!/^\d{1,3}$/.test(String(x.number).trim()) || +x.number < 1) { setMsg('A section number is a number from 1 to 999.', true); return; }
+      if (/^[=+\-@]/.test(String(x.note || '').trim())) { setMsg('A note can’t start with = + - or @.', true); return; }
+      call('adminSaveSection', { sectionId: x.sectionId, number: String(x.number).trim(), note: String(x.note || '').trim(), order: typeof x.order === 'number' ? x.order : undefined, active: true }, { tries: 3 })
+        .then(function () { if (board) loadBoard().then(renderMain).catch(function () {}); renderPast(); })
+        .catch(function (err) { setMsg(err.code === 'conflict' ? 'Another section already has number ' + String(x.number).trim() + '.' : errText(err), true); });
+    }
+  });
+
+  start();
+})();
+</script>
+</body>
+</html>
